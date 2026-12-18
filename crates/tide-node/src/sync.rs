@@ -350,7 +350,7 @@ async fn download_and_apply(
     local_old: Option<&Entry>,
     had_conflict: bool,
     peer_name: &str,
-    _peer_id: &str,
+    peer_id: &str,
 ) -> Result<()> {
     let folder_id = &folder.id;
     let manifest = fetch_manifest(node, io, folder_id, &r.file_hash, r.size).await?;
@@ -362,6 +362,25 @@ async fn download_and_apply(
     let total_chunks = manifest.chunks.len();
     let total_bytes = manifest.size;
     let started = now_ms();
+
+    // P1: parallel chunk reception across connected peers sharing this folder.
+    let cfg = node.config();
+    let limits = crate::swarm::SwarmLimits {
+        max_peers: cfg.swarm_max_peers,
+        chunks_per_peer: cfg.swarm_chunks_per_peer,
+        max_inflight: cfg.swarm_max_inflight,
+        chunk_timeout_ms: cfg.swarm_chunk_timeout_ms,
+    };
+    let swarm_peers = if limits.parallel_enabled() {
+        node.swarm_peers_for_folder(folder_id, peer_id, limits.max_peers)
+    } else {
+        Vec::new()
+    };
+    let initial_peers = if swarm_peers.is_empty() {
+        1
+    } else {
+        swarm_peers.len().min(limits.max_peers)
+    };
     node.transfer_set(TransferInfo {
         folder_id: folder_id.clone(),
         path: r.path.clone(),
@@ -371,46 +390,142 @@ async fn download_and_apply(
         done_chunks: 0,
         total_bytes,
         done_bytes: 0,
+        parallel_peers: initial_peers,
         started_ms: started,
         updated_ms: started,
     });
 
-    let mut done_chunks = 0usize;
-    for hash in &manifest.chunks {
-        if !store.has(hash) {
-            let resp = io
-                .request(|req_id| Wire::NeedChunk {
-                    req_id,
-                    folder_id: folder_id.clone(),
-                    chunk_hash: hash.clone(),
-                })
-                .await?;
-            let blob = match resp {
-                Wire::Chunk { data: Some(b), .. } => b,
-                Wire::Chunk { data: None, .. } => {
-                    return Err(TideError::protocol(format!(
-                        "peer does not have chunk {hash}"
-                    )))
-                }
-                other => {
-                    return Err(TideError::protocol(format!(
+    if !swarm_peers.is_empty() {
+        // Swarm path: up to `max_peers` peers, `chunks_per_peer` requests per
+        // peer, `max_inflight` total. Each blob is verified before storing;
+        // a slow/failed/corrupt peer is dropped and its chunks retried on the
+        // remaining peers.
+        let node_fetch = node.clone();
+        let timeout_ms = limits.chunk_timeout_ms;
+        let peers_for_fetch = std::sync::Arc::new(swarm_peers.clone());
+        let folder_for_fetch = folder_id.clone();
+        let fetch = move |peer_idx: usize, hash: String| {
+            let node = node_fetch.clone();
+            let peer_id = peers_for_fetch[peer_idx].peer_id.clone();
+            let folder_id = folder_for_fetch.clone();
+            async move {
+                let resp = node
+                    .request_from_peer(&peer_id, timeout_ms, |req_id| Wire::NeedChunk {
+                        req_id,
+                        folder_id: folder_id.clone(),
+                        chunk_hash: hash.clone(),
+                    })
+                    .await?;
+                match resp {
+                    Wire::Chunk { data: Some(b), .. } => Ok(Some(b)),
+                    Wire::Chunk { data: None, .. } => Ok(None),
+                    other => Err(TideError::protocol(format!(
                         "unexpected response to NeedChunk: {other:?}"
-                    )))
+                    ))),
                 }
-            };
-            store.put_encrypted_verified(hash, &blob, &folder.folder_key)?;
-            node.inner
-                .stats
-                .chunks_received
-                .fetch_add(1, Ordering::SeqCst);
-            node.inner
-                .stats
-                .bytes_received
-                .fetch_add(blob.len() as u64, Ordering::SeqCst);
+            }
+        };
+        let node_cb = node.clone();
+        let folder_id_cb = folder_id.clone();
+        let path_cb = r.path.clone();
+        let chunk_size = manifest.chunk_size as u64;
+        let outcome = crate::swarm::fetch_chunks_swarm(
+            &manifest,
+            &store,
+            &folder.folder_key,
+            &swarm_peers,
+            &limits,
+            fetch,
+            move |ev| match ev {
+                crate::swarm::SwarmEvent::ChunkStored {
+                    bytes,
+                    done_chunks,
+                    active_peers,
+                    ..
+                } => {
+                    node_cb
+                        .inner
+                        .stats
+                        .chunks_received
+                        .fetch_add(1, Ordering::SeqCst);
+                    node_cb
+                        .inner
+                        .stats
+                        .bytes_received
+                        .fetch_add(bytes, Ordering::SeqCst);
+                    let done_bytes = (done_chunks as u64 * chunk_size).min(total_bytes);
+                    node_cb.transfer_update(&folder_id_cb, &path_cb, done_chunks, done_bytes);
+                    node_cb.transfer_set_peers(&folder_id_cb, &path_cb, active_peers);
+                }
+                crate::swarm::SwarmEvent::PeerDropped {
+                    peer_name,
+                    reason,
+                    active_peers,
+                    ..
+                } => {
+                    node_cb.add_event(
+                        Some(&folder_id_cb),
+                        "swarm_peer_dropped",
+                        &format!(
+                            "병렬 수신: 느린/끊긴 피어 제외 — {peer_name} ({reason}); 남은 병렬 피어 {active_peers}개 ({})",
+                            path_cb
+                        ),
+                    );
+                    node_cb.transfer_set_peers(&folder_id_cb, &path_cb, active_peers);
+                }
+                crate::swarm::SwarmEvent::ActivePeers(n) => {
+                    node_cb.transfer_set_peers(&folder_id_cb, &path_cb, n);
+                }
+            },
+        )
+        .await?;
+        tracing::debug!(
+            path = %r.path,
+            total = outcome.total_chunks,
+            peers = outcome.peers_used,
+            dropped = outcome.peers_dropped.len(),
+            retries = outcome.retries,
+            "parallel chunk reception finished"
+        );
+    } else {
+        // Legacy sequential path (swarm limits at 0/1, or no usable peer).
+        let mut done_chunks = 0usize;
+        for hash in &manifest.chunks {
+            if !store.has(hash) {
+                let resp = io
+                    .request(|req_id| Wire::NeedChunk {
+                        req_id,
+                        folder_id: folder_id.clone(),
+                        chunk_hash: hash.clone(),
+                    })
+                    .await?;
+                let blob = match resp {
+                    Wire::Chunk { data: Some(b), .. } => b,
+                    Wire::Chunk { data: None, .. } => {
+                        return Err(TideError::protocol(format!(
+                            "peer does not have chunk {hash}"
+                        )))
+                    }
+                    other => {
+                        return Err(TideError::protocol(format!(
+                            "unexpected response to NeedChunk: {other:?}"
+                        )))
+                    }
+                };
+                store.put_encrypted_verified(hash, &blob, &folder.folder_key)?;
+                node.inner
+                    .stats
+                    .chunks_received
+                    .fetch_add(1, Ordering::SeqCst);
+                node.inner
+                    .stats
+                    .bytes_received
+                    .fetch_add(blob.len() as u64, Ordering::SeqCst);
+            }
+            done_chunks += 1;
+            let done_bytes = (done_chunks as u64 * manifest.chunk_size as u64).min(total_bytes);
+            node.transfer_update(folder_id, &r.path, done_chunks, done_bytes);
         }
-        done_chunks += 1;
-        let done_bytes = (done_chunks as u64 * manifest.chunk_size as u64).min(total_bytes);
-        node.transfer_update(folder_id, &r.path, done_chunks, done_bytes);
     }
 
     // Assemble the file in a temp file next to the target, then rename atomically.

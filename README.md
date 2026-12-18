@@ -1,6 +1,6 @@
 # tide
 
-**tide**는 Tailscale 위에서 동작하는 자체 구현 파일 동기화 도구(MVP)다. Resilio Sync 대체를 목표로 2026년에 클린룸으로 새로 작성했으며, 폴더 단위 양방향 동기화·토렌트 방식 청크 전송(분할·해시 검증·이어받기)·기기 ed25519 신원 기반 TLS(mTLS)·초대 링크·충돌 사본·히스토리/휴지통·선택 동기화·읽기전용 공유(쓰기 승인제)를 제공한다. 관리 평면은 CLI(`tide`/`tidectl`), REST API, 내장 웹 대시보드다.
+**tide**는 Tailscale 위에서 동작하는 자체 구현 파일 동기화 도구(MVP)다. Resilio Sync 대체를 목표로 2026년에 클린룸으로 새로 작성했으며, 폴더 단위 양방향 동기화·토렌트 방식 청크 전송(분할·해시 검증·이어받기)·기기 ed25519 신원 기반 TLS(mTLS)·초대 링크·충돌 사본·히스토리/휴지통·선택 동기화·읽기전용 공유(쓰기 승인제)·초기 합류 보호·대량 삭제 가드·기본 제외 목록·여러 피어에서의 병렬 청크 수신을 제공한다. 관리 평면은 CLI(`tide`/`tidectl`), REST API, 내장 웹 대시보드다.
 
 > 이 저장소는 **MVP**다. 단위·통합 테스트는 모두 통과하지만, 실제 시놀로지 NAS·모바일에서는 아직 실행 검증하지 않았다. 속도·대역폭·CPU/메모리 부하 수치는 측정하지 않았으며 문서에도 적지 않는다.
 
@@ -83,9 +83,10 @@ tide serve [--config F] [--data-dir D] [--listen ADDR] [--api-listen ADDR|none]
            [--api-token T] [--no-watch] [--no-tailscale] [--sync-tick-ms N] [--chunk-size N]
 tide status                              전체 상태(폴더·피어·전송·발견·이벤트·통계)
 tide identity                            기기 id/이름/주소
-tide folder list|add <path>|rm|rescan|files <id>|exclude <id> p1,p2|subpaths <id> a,b
+tide folder list|add <path>|rm|rescan <id> [--allow-mass-delete]|confirm-deletes <id>
+tide folder files <id>|exclude <id> p1,p2|subpaths <id> a,b
 tide invite <folder> [--read-only] [--expires SEC] [--multi-use]
-tide join <tide://invite/...> <local path> [--name N]
+tide join <tide://invite/...> <local path> [--name N] [--preserve-existing]
 tide peer list|add <host:port>|rm <device_id>
 tide events [--limit N] [--since ID]
 tide history <folder> <path>             파일 버전 히스토리
@@ -106,12 +107,13 @@ GET  /api/status                 기기·폴더·피어·전송·발견·최근 
 GET  /api/identity
 GET  /api/folders                POST /api/folders {path,name}
 GET  /api/folders/:id            DELETE /api/folders/:id
-GET  /api/folders/:id/files      POST /api/folders/:id/rescan
+GET  /api/folders/:id/files      POST /api/folders/:id/rescan {allow_mass_delete?}
+POST /api/folders/:id/confirm-deletes                 ← 보류된 대량 삭제 확인·전파
 PUT  /api/folders/:id/options    {selected_subpaths?, excludes?}
 GET  /api/folders/:id/history?path=…     POST /api/folders/:id/restore {path,version_id}
 POST /api/folders/:id/invite {read_only?,expires_in_secs?,one_time?}   ← 전체 링크는 이 응답에서 1회만
 GET  /api/folders/:id/invites    DELETE /api/invites/:id (폐기)
-POST /api/invites/accept {link,path,name?}
+POST /api/invites/accept {link,path,name?,preserve_existing?}
 GET  /api/folders/:id/requests   POST /api/folders/:id/requests/:req/approve|reject
 GET  /api/peers                  POST /api/peers {address}   DELETE /api/peers/:device_id
 GET  /api/events?since=&limit=   GET /api/trash   POST /api/trash/:id/restore
@@ -135,8 +137,58 @@ GET  /api/discovery              GET /api/partials/:id
 | F9 | 히스토리 | 파일 변경마다 이전 버전 기록(경로당 기본 10개), 청크 저장소에서 복원. 원격 삭제는 30일 휴지통 경유 후 복원 |
 | F10 | 선택 동기화 | `.tideignore`(gitignore 문법), 기기별 제외 패턴, 하위 경로 선택(`selected_subpaths`) — 제외 경로는 내려받지도 올리지도 않음 |
 | F11 | 읽기전용 공유 | 읽기전용 폴더는 로컬 변경 시 `write_requests`를 만들고 소유자에게 승인 요청, 소유자가 승인하면 ACL이 읽기/쓰기로 바뀌고 그때 변경이 전파됨 |
+| F12 | 초기 합류 보호 | 비어 있지 않은 로컬 폴더로 합류하면 기본 **거부**(`join_refused` 이벤트·오류). `--preserve-existing`(API `preserve_existing: true`)이면 기존 로컬 파일을 `(충돌 - 기기명)` 사본으로 남기고 합류(`join_preserved_existing` 이벤트) — 양쪽 파일 모두 보존 |
+| F13 | 대량 삭제 가드 | 한 스캔에서 삭제로 판정된 파일이 절대 개수(기본 20) 초과 **또는** 색인 활성 파일 대비 비율(기본 25%, 삭제 2개 이상부터) 초과면 삭제 전파를 보류. 폴더 상태(`pending_mass_delete`)·이벤트(`mass_delete_held`)로 노출하고, `tide folder rescan <id> --allow-mass-delete` / `tide folder confirm-deletes <id>` / `POST /api/folders/:id/confirm-deletes`로 확인해야 반영. 이동·이름변경(같은 해시가 새 경로로 추가된 경우)은 해시 기반으로 정상 처리되고 가드에 계산되지 않음 |
+| F14 | 기본 제외 목록 | NAS 시스템 메타데이터·OS 불필요 파일·오피스 임시 파일을 내장 기본으로 제외. `.tideignore`의 `!` 규칙(예: `!@eaDir/`)으로 해제 가능 |
+| F15 | 병렬 청크 수신 | 한 파일의 빠진 청크를 연결된 여러 피어에서 동시에 당겨온다. 청크별 해시 검증·청크 단위 이어받기 유지. 응답 실패·중단·느린 피어는 이 다운로드에서 제외하고 남은 피어로 계속한다. 동시 피어는 `transfers[].parallel_peers`로 노출 |
 
-2차(이번에 구현하지 않음): 속도 제한·시간대 스케줄, 웹훅/알림, 파일 잠금, 모바일 사진 백업(native 클라이언트), 다중 피어 대역폭 분산, 휴지통 기간 설정, 감시 폴더 통계, CLI 패키지 배포·자동 업데이트, 패스프레이즈 파생 키(기밀 폴더) 등.
+2차(이번에 구현하지 않음): 속도 제한·시간대 스케줄, 웹훅/알림, 파일 잠금, 모바일 사진 백업(native 클라이언트), 휴지통 기간 설정, 감시 폴더 통계, CLI 패키지 배포·자동 업데이트, 패스프레이즈 파생 키(기밀 폴더) 등.
+
+### 4.1 기본 제외 목록 (F14)
+
+`IgnoreMatcher`가 `.tideignore`보다 먼저 내장 패턴을 불러온다(뒤에 오는 패턴이 이기므로 사용자 `.tideignore`가 우선). 기본 목록:
+
+```
+@eaDir            #recycle          #snapshot         @SynoResource
+@tmp              .@__thumb         .DS_Store         Thumbs.db
+desktop.ini       ~$*               .Spotlight-V100   .fseventsd
+```
+
+- NAS(시놀로지) 공유 폴더의 `@eaDir`·`#recycle`·`#snapshot`·`@SynoResource` 썸네일/휴지통/스냅샷 메타데이터, OS 불필요 파일(`.DS_Store`·`Thumbs.db`·`desktop.ini`·`.Spotlight-V100`·`.fseventsd`), 오피스 잠금/임시 파일(`~$*`)이 색인·동기화되지 않는다.
+- **해제**: `.tideignore`에 `!@eaDir/`처럼 `!` 규칙을 쓰면 해당 기본 패턴보다 우선한다(디렉터리는 먼저 디렉터리를 해제해야 안의 파일이 포함됨 — gitignore와 같은 규칙). 예: `!@eaDir/`. 다른 기본 패턴은 그대로 유지된다.
+- 이 목록에 해당하던 파일이 이전 버전에서 이미 색인돼 있었다면 다음 스캔에서 선택 해제(`local_unselect`)로 로컬 행만 지우고 삭제를 피어로 전파하지 않는다.
+
+### 4.2 초기 합류 보호 — A1 (F12)
+
+- `join_folder()`는 합류 대상 로컬 폴더에 (기본 제외를 뺀) 파일이 하나라도 있으면 기본적으로 **거부**한다. 폴더 행·ACL을 만들지 않고, `join_refused` 이벤트를 남기며 오류를 반환한다(CLI·API에 안내 문구 포함).
+- `tide join <link> <path> --preserve-existing`(API `POST /api/invites/accept {link, path, preserve_existing: true}`): 합류 전에 기존 로컬 파일을 각각 `파일명 (충돌 - 기기명).확장자` 유일 사본으로 rename해 둔 뒤 합류를 진행한다. 따라서 소유자 파일은 원래 경로로 도착하고, 기존 로컬 파일은 충돌 사본으로 남아 양쪽에 모두 보존된다. `join_preserved_existing` 이벤트가 남는다.
+- `.tideignore`는 데이터가 아닌 설정 파일로 보고 보존 대상에서 제외한다(그대로 둠). 기본 제외 목록에 해당하는 파일(예: `.DS_Store`)은 애초에 합류 거부 조건에 세지 않고 건드리지 않는다.
+- 보존 합류가 초대 거부(사용됨·폐기 등)로 실패하면 rename을 원래대로 되돌린다(`join_preserve_rolled_back` 이벤트).
+
+### 4.3 대량 삭제 가드 — A2 (F13)
+
+마운트 해제·권한 상실로 폴더가 비어 보일 때 대량 삭제가 피어로 퍼지는 것을 막는다.
+
+- 한 번의 스캔에서 삭제로 판정된 파일 수 `D`(이동·이름변경 제외)가
+  - (a) `mass_delete_max_files`(기본 **20**) **초과**, 또는
+  - (b) `mass_delete_max_ratio_percent`(기본 **25%**) **초과** — `D ≥ mass_delete_ratio_min_files`(기본 **2**)일 때만 비율 규칙 적용
+  이면 삭제(톰스톤)를 만들지 않고 **보류**한다.
+- 보류 상태는 `GET /api/status`·`GET /api/folders/:id`의 폴더 항목 `pending_mass_delete`(`count`, `indexed_files`, `ratio_percent`, `reason`, `sample_paths`…)와 이벤트 `mass_delete_held`로 노출된다. CLI `tide status`·`tide folder rescan`에도 표시된다.
+- **확인 방법**(택1): `tide folder rescan <id> --allow-mass-delete` · `tide folder confirm-deletes <id>` · `POST /api/folders/:id/rescan {"allow_mass_delete": true}` · `POST /api/folders/:id/confirm-deletes` · 대시보드 폴더 카드의 “삭제 확인·전파” 버튼. 확인 시 `mass_delete_confirmed` 이벤트와 함께 톰스톤이 전파된다.
+- 보류 중에 파일이 다시 보이거나 삭제 후보가 임계치 이하로 줄면 보류가 자동 해제된다(`mass_delete_cleared` 이벤트).
+- 이동·이름변경: 같은 스캔에서 삭제된 경로의 해시가 새로 추가된 경로의 해시와 같으면 삭제가 아닌 이동으로 보고 정상 전파한다(가드 계산 제외).
+- 임계치 설정은 `config.json`의 `mass_delete_max_files`, `mass_delete_max_ratio_percent`, `mass_delete_ratio_min_files`(0이면 해당 규칙 비활성).
+
+### 4.4 병렬 청크 수신 — P1 (F15)
+
+- 한 파일의 청크를 연결된 여러 피어 세션에서 동시에 당겨온다. 각 피어 세션의 writer·reader로 직접 요청·응답을 주고받아(세션 메인 루프가 다른 작업으로 바쁘더라도 응답) 서로 다른 피어의 청크를 병렬로 받는다.
+- 설정(`config.json`, 기본값): `swarm_max_peers` **4** (동시 피어 수), `swarm_chunks_per_peer` **4** (피어당 동시 청크), `swarm_max_inflight` **16** (전체 동시 요청 상한), `swarm_chunk_timeout_ms` **5000** (한 청크 요청 타임아웃 — 넘으면 느린 피어로 보고 이 다운로드에서 제외).
+- **셋 중 하나라도 0 또는 1이면 기존 순차 다운로드 경로**를 그대로 쓴다(회귀 없음).
+- 청크마다 기존과 똑같이 ChaCha20-Poly1305 복호화 + BLAKE3 해시 검증을 통과해야 저장한다. 이미 저장소에 있는 청크는 요청하지 않는다(청크 단위 이어받기 유지).
+- 응답 실패·타임아웃·연결 끊김·검증 실패(손상 청크)를 낸 피어는 그 파일 다운로드에서 제외하고, 할당됐던 청크는 다른 피어로 다시 요청한다. 피어가 해당 청크를 갖고 있지 않다고 답하면 그 청크만 다른 피어로 재시도한다. 남은 피어가 하나도 없을 때만 다운로드가 실패한다.
+- 다운로드 내내 폴더 스캔 잠금(`lock_scan`)을 잡는 기존 구조는 그대로다(성능 개선은 범위 밖).
+- 진행 중인 다운로드의 현재 병렬 피어 수는 `GET /api/status`의 `transfers[].parallel_peers`와 대시보드 전송 카드에 표시된다. 피어 제외는 이벤트 `swarm_peer_dropped`로 남는다.
+- **성능·대역폭·CPU 수치는 측정하지 않았다.**
 
 ---
 
@@ -236,14 +288,18 @@ cargo build --release --target x86_64-unknown-linux-musl -p tide-cli
 cargo test --workspace
 ```
 
-- 단위 테스트: `tide-core`(32), `tide-net`(8), `tide-node`(7), `tide-api`(1)
-- 통합 테스트(`crates/tide-node/tests/sync_integration.rs`) — 실제 TCP + TLS 세션을 루프백에서 맺는 두 노드:
+- 단위 테스트: `tide-core`(34), `tide-net`(8), `tide-node`(13 — 판단 로직·병렬 수신 스케줄러 목 테스트 포함), `tide-api`(1)
+- 통합 테스트(`crates/tide-node/tests/sync_integration.rs`) — 실제 TCP + TLS 세션을 루프백에서 맺는 노드들:
   1. 생성→전파, 양방향 생성, 수정 전파, 삭제 전파(휴지통 경유)와 휴지통 복원, **재시작 후 재개·따라잡기**
   2. **충돌**: 연결이 끊긴 동안 양쪽 동시 수정 → 결정적 승자 + 양쪽에 `(충돌 - 기기명)` 사본 + 양쪽 이력에 `conflict` 기록
   3. **초대 링크**: 만료 거부, 1회용(두 번째 사용 거부), 폐기 거부, **읽기전용 + 쓰기 승인/거부**
   4. **히스토리 복원**(수정 2회 뒤 이전 버전 복원이 다시 전파), **선택 동기화**(`.tideignore`, 기기별 제외, 하위 경로 선택)
   5. **청크 이어받기**: 일부 청크를 미리 채워 둔 상태에서 나머지만 요청해 파일이 완성됨(서버가 내보낸 청크 수로 확인)
   6. **Resilio 폴더 채택 + 마스킹**: `.sync/` 제외와 `IgnoreList`→`.tideignore` 1회 가져오기, `*.Conflict` 보존·동기화, 이벤트·상태·초대 목록에 링크·토큰·폴더 키 비노출
+  7. **초기 합류 보호(A1)**: 비어 있지 않은 폴더로 기본 합류 거부(`join_refused`)·파일 무변경 / `preserve_existing` 시 기존 파일이 `(충돌 - 기기명)` 사본으로 양쪽에 보존되고 소유자 파일은 원래 경로 유지
+  8. **대량 삭제 가드(A2)**: 비율 초과·절대 개수 초과 시 전파 보류·상태 API `pending_mass_delete`·이벤트, `allow_mass_delete`/`confirm_mass_delete` 후 전파, 일괄 이름변경은 가드 미발동, 파일 복귀 시 보류 해제
+  9. **기본 제외 목록(A3)**: `@eaDir`·`#recycle`·`#snapshot`·`.DS_Store`·`Thumbs.db`·`desktop.ini`·`~$*` 등이 색인·동기화되지 않음(단위 테스트에서 `.tideignore` `!@eaDir/` 해제도 확인)
+  10. **병렬 청크 수신(P1)**: 2피어에서 빠진 청크가 나뉘어 받아지고(양쪽 `chunks_served > 0`, 합계 = 빠진 청크 수) 일부를 미리 채운 경우 나머지만 요청(이어받기) / 손상 청크를 준 피어를 제외하고 다른 피어로 완료 + `swarm_peer_dropped` 이벤트 / `swarm_*` 0·1 설정 시 순차 경로 동작
 - API 통합 테스트(`crates/tide-api/tests/api_smoke.rs`): 인증(401/200), 폴더·초대·합류·동기화·이벤트·폐기·404 오류를 REST만으로 수행
 - CI: `.github/workflows/ci.yml` — `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test --workspace --locked` (ubuntu-latest)
 
@@ -255,8 +311,9 @@ cargo test --workspace
 - 패스프레이즈 파생 키(기밀 폴더) 없음 — 2차.
 - 파일·경로 메타데이터(파일명·크기)는 로컬 DB에 평문, 전송 구간만 TLS로 보호.
 - 동기화는 피어 세션마다 tick(기본 500ms)마다 폴더의 **전체 Entry 목록**을 교환하는 방식(델타 아님). 큰 폴더에서는 트래픽이 커질 수 있다.
-- 청크 요청은 순차 처리, 세션당 동시 전송은 제한적(multiple peer 대역폭 분산 없음).
+- 청크 수신은 기본으로 여러 피어에서 병렬이고 피어당 여러 청크를 동시에 요청한다(`swarm_*` 설정, 셋 중 하나라도 0/1이면 기존 순차 경로). 다운로드 내내 폴더 스캔 잠금(`lock_scan`)을 잡는 구조는 그대로이며, **성능·대역폭·CPU 수치는 측정하지 않았다**.
 - 오래된 버전·휴지통이 참조하지 않는 청크의 가비지 컬렉션이 없다(디스크 사용량 증가).
+- 대량 삭제 가드의 비율 규칙은 삭제 2개 이상부터 적용한다(단일 파일 삭제는 보류하지 않음). 초기 합류 보호에서 `.tideignore`는 설정 파일로 보고 `--preserve-existing`의 보존 rename 대상에서 제외한다.
 - 초대를 받았는데 초대한 피어가 오프라인이면 폴더 행은 만들고 재시도하지만, 그 사이 프로세스가 재시작되면 대기 중인 claim은 메모리에만 있어 다시 `join`해야 할 수 있다.
 - 웹 대시보드는 폴링 기반(2초)이고 파일 선택 동기화 UI(placeholder)는 없다.
 - 심볼릭 링크·특수 파일은 동기화하지 않는다.

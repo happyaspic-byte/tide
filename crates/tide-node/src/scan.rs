@@ -1,16 +1,16 @@
 //! Folder scanning: diff disk vs index, hash changed files, store chunks,
 //! update journal/history/events. Runs inside `spawn_blocking`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use tide_core::chunker;
-use tide_core::db::{Entry, Folder};
+use tide_core::db::{Db, Entry, Folder};
 use tide_core::error::{Result, TideError};
 use tide_core::ignore::IgnoreMatcher;
 use tide_core::now_ms;
 
-use crate::node::{Node, ScanStats};
+use crate::node::{Node, PendingMassDelete, ScanStats};
 use crate::util::mtime_ms;
 
 fn dir_may_contain(rel_dir: &str, subs: &[String]) -> bool {
@@ -26,7 +26,44 @@ fn dir_may_contain(rel_dir: &str, subs: &[String]) -> bool {
     })
 }
 
-pub fn scan_folder_blocking(node: &Node, folder: &Folder) -> Result<(ScanStats, Vec<String>)> {
+/// Mark one previously indexed file as locally deleted (tombstone) so the
+/// deletion propagates to peers, keeping its old version in history.
+#[allow(clippy::too_many_arguments)]
+fn mark_deleted(
+    db: &Db,
+    folder: &Folder,
+    path: &str,
+    e: &Entry,
+    now: i64,
+    device_id: &str,
+    history_limit: u32,
+) -> Result<()> {
+    db.add_version(&folder.id, e, "local_delete", history_limit)?;
+    let ne = Entry {
+        path: path.to_string(),
+        file_hash: String::new(),
+        size: 0,
+        mtime_ms: now,
+        version: e.version + 1,
+        device_id: device_id.to_string(),
+        deleted: true,
+        synced_hash: e.synced_hash.clone(),
+    };
+    db.upsert_entry(&folder.id, &ne)?;
+    db.add_journal(&folder.id, path, "local_delete", None)?;
+    db.add_event(
+        Some(&folder.id),
+        "local_file_removed",
+        &format!("로컬 삭제: {path}"),
+    )?;
+    Ok(())
+}
+
+pub fn scan_folder_blocking(
+    node: &Node,
+    folder: &Folder,
+    allow_mass_delete: bool,
+) -> Result<(ScanStats, Vec<String>)> {
     let root = Path::new(&folder.path);
     if !root.is_dir() {
         return Err(TideError::input(format!(
@@ -97,6 +134,9 @@ pub fn scan_folder_blocking(node: &Node, folder: &Folder) -> Result<(ScanStats, 
         .collect();
     let now = now_ms();
     let mut changed: Vec<String> = Vec::new();
+    // Hashes of files newly added under a path in this scan: a deletion whose
+    // hash shows up here is a move/rename and is processed normally (A2).
+    let mut added_hashes: HashSet<String> = HashSet::new();
 
     let mut disk_sorted: Vec<(String, (u64, i64))> =
         disk.iter().map(|(k, v)| (k.clone(), *v)).collect();
@@ -168,6 +208,7 @@ pub fn scan_folder_blocking(node: &Node, folder: &Folder) -> Result<(ScanStats, 
                 changed.push(rel.clone());
                 if resurrected {
                     stats.added += 1;
+                    added_hashes.insert(manifest.file_hash.clone());
                 } else {
                     stats.changed += 1;
                 }
@@ -192,6 +233,7 @@ pub fn scan_folder_blocking(node: &Node, folder: &Folder) -> Result<(ScanStats, 
                 )?;
                 changed.push(rel.clone());
                 stats.added += 1;
+                added_hashes.insert(manifest.file_hash.clone());
             }
         }
     }
@@ -199,6 +241,8 @@ pub fn scan_folder_blocking(node: &Node, folder: &Folder) -> Result<(ScanStats, 
     // 2. Deletions: indexed as active but missing on disk (including paths now excluded).
     let mut existing_sorted: Vec<(&String, &Entry)> = existing.iter().collect();
     existing_sorted.sort_by(|a, b| a.0.cmp(b.0));
+
+    let mut candidates: Vec<(&String, &Entry)> = Vec::new();
     for (path, e) in existing_sorted {
         if e.deleted {
             continue;
@@ -215,26 +259,128 @@ pub fn scan_folder_blocking(node: &Node, folder: &Folder) -> Result<(ScanStats, 
             stats.skipped += 1;
             continue;
         }
-        db.add_version(&folder.id, e, "local_delete", history_limit)?;
-        let ne = Entry {
-            path: path.clone(),
-            file_hash: String::new(),
-            size: 0,
-            mtime_ms: now,
-            version: e.version + 1,
-            device_id: device_id.clone(),
-            deleted: true,
-            synced_hash: e.synced_hash.clone(),
-        };
-        db.upsert_entry(&folder.id, &ne)?;
-        db.add_journal(&folder.id, path, "local_delete", None)?;
-        db.add_event(
-            Some(&folder.id),
-            "local_file_removed",
-            &format!("로컬 삭제: {path}"),
-        )?;
-        changed.push(path.clone());
+        candidates.push((path, e));
+    }
+
+    // A2: separate moves/renames (content still present at a newly added path
+    // in this scan) from true deletions. Renames propagate normally and never
+    // count toward the mass-delete guard.
+    let mut renames: Vec<(&String, &Entry)> = Vec::new();
+    let mut deletions: Vec<(&String, &Entry)> = Vec::new();
+    for (path, e) in candidates {
+        if !e.file_hash.is_empty() && added_hashes.contains(&e.file_hash) {
+            renames.push((path, e));
+        } else {
+            deletions.push((path, e));
+        }
+    }
+
+    for (path, e) in &renames {
+        mark_deleted(&db, folder, path, e, now, &device_id, history_limit)?;
+        changed.push((*path).clone());
         stats.removed += 1;
+    }
+
+    // A2 mass-delete guard: hold propagation when one scan would delete more
+    // than `mass_delete_max_files` files OR more than
+    // `mass_delete_max_ratio_percent`% of the active index (the ratio rule
+    // applies only from `mass_delete_ratio_min_files` deletions upward).
+    let config = node.config();
+    let active_total = existing.values().filter(|e| !e.deleted).count();
+    let max_files = config.mass_delete_max_files;
+    let max_ratio = config.mass_delete_max_ratio_percent;
+    let ratio_min_files = config.mass_delete_ratio_min_files.max(1);
+    let over_count = max_files > 0 && deletions.len() > max_files;
+    let over_ratio = max_ratio > 0
+        && deletions.len() >= ratio_min_files
+        && active_total > 0
+        && (deletions.len() as u64) * 100 > (active_total as u64) * (max_ratio as u64);
+    let would_hold = !deletions.is_empty() && (over_count || over_ratio);
+    let hold_key = PendingMassDelete::meta_key(&folder.id);
+    let prev_hold = crate::node::read_mass_delete_hold(&db, &folder.id);
+
+    if would_hold && !allow_mass_delete {
+        let count = deletions.len();
+        let ratio_percent = if active_total > 0 {
+            (count as u64 * 100 / active_total as u64) as u32
+        } else {
+            0
+        };
+        let mut reasons: Vec<String> = Vec::new();
+        if over_count {
+            reasons.push(format!(
+                "삭제 후보 {count}개가 절대 상한 {max_files}개 초과"
+            ));
+        }
+        if over_ratio {
+            reasons.push(format!(
+                "삭제 후보 {count}개가 색인 활성 파일 {active_total}개 대비 {ratio_percent}%로 비율 상한 {max_ratio}% 초과"
+            ));
+        }
+        let pd = PendingMassDelete {
+            folder_id: folder.id.clone(),
+            count,
+            indexed_files: active_total,
+            ratio_percent,
+            max_files,
+            max_ratio_percent: max_ratio,
+            reason: reasons.join("; "),
+            sample_paths: deletions
+                .iter()
+                .take(20)
+                .map(|(p, _)| (*p).clone())
+                .collect(),
+            created_ms: now,
+        };
+        let same_as_prev = prev_hold
+            .as_ref()
+            .map(|p| {
+                p.count == pd.count
+                    && p.indexed_files == pd.indexed_files
+                    && p.sample_paths == pd.sample_paths
+            })
+            .unwrap_or(false);
+        if !same_as_prev {
+            db.set_meta(&hold_key, &serde_json::to_string(&pd)?)?;
+            let ev_msg = format!(
+                "대량 삭제 보류: 로컬에서 {count}개 파일이 사라진 것으로 보여 삭제 전파를 보류했습니다 ({}). 정말 삭제한 것이면 `tide folder rescan <id> --allow-mass-delete`(또는 API allow_mass_delete / confirm-deletes)로 확인하세요",
+                pd.reason
+            );
+            tracing::warn!(folder = %folder.id, "{ev_msg}");
+            db.add_event(Some(&folder.id), "mass_delete_held", &ev_msg)?;
+        } else {
+            tracing::debug!(
+                folder = %folder.id,
+                "대량 삭제 보류 유지: {count}개 (이미 보류 중)"
+            );
+        }
+        stats.held_deletions = count;
+    } else {
+        for (path, e) in &deletions {
+            mark_deleted(&db, folder, path, e, now, &device_id, history_limit)?;
+            changed.push((*path).clone());
+            stats.removed += 1;
+        }
+        if allow_mass_delete && would_hold {
+            db.delete_meta(&hold_key)?;
+            let msg = format!(
+                "대량 삭제 확인됨: {}개 파일의 삭제를 전파합니다",
+                deletions.len()
+            );
+            tracing::warn!(folder = %folder.id, "{msg}");
+            db.add_event(Some(&folder.id), "mass_delete_confirmed", &msg)?;
+        } else if prev_hold.is_some() {
+            db.delete_meta(&hold_key)?;
+            let msg = if deletions.is_empty() {
+                "대량 삭제 보류 해소: 삭제 후보가 사라졌습니다 (파일이 다시 보입니다)".to_string()
+            } else {
+                format!(
+                    "대량 삭제 보류 해소: 남은 삭제 후보 {}개는 임계치 이하입니다",
+                    deletions.len()
+                )
+            };
+            db.add_event(Some(&folder.id), "mass_delete_cleared", &msg)?;
+        }
     }
 
     Ok((stats, changed))

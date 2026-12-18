@@ -10,6 +10,13 @@ use crate::error::{Result, TideError};
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:7654";
 pub const DEFAULT_API_LISTEN: &str = "127.0.0.1:8787";
 pub const DEFAULT_TAILSCALE_PORT: u16 = 7654;
+pub const DEFAULT_MASS_DELETE_MAX_FILES: usize = 20;
+pub const DEFAULT_MASS_DELETE_MAX_RATIO_PERCENT: u32 = 25;
+pub const DEFAULT_MASS_DELETE_RATIO_MIN_FILES: usize = 2;
+pub const DEFAULT_SWARM_MAX_PEERS: usize = 4;
+pub const DEFAULT_SWARM_CHUNKS_PER_PEER: usize = 4;
+pub const DEFAULT_SWARM_MAX_INFLIGHT: usize = 16;
+pub const DEFAULT_SWARM_CHUNK_TIMEOUT_MS: u64 = 5000;
 
 pub fn default_data_dir() -> PathBuf {
     if let Ok(v) = std::env::var("TIDE_DATA_DIR") {
@@ -57,6 +64,27 @@ pub struct NodeConfig {
     /// Watch folders with OS filesystem notifications.
     pub watch: bool,
     pub connect_timeout_ms: u64,
+    /// Mass-delete guard: hold local deletions when one scan would delete more
+    /// than this many files (default 20). `0` disables the absolute rule.
+    pub mass_delete_max_files: usize,
+    /// Mass-delete guard: hold local deletions when they exceed this percentage
+    /// of the active indexed files (default 25%). `0` disables the ratio rule.
+    pub mass_delete_max_ratio_percent: u32,
+    /// Mass-delete guard: minimum deletion count before the ratio rule applies
+    /// (default 2 — a single deleted file is never treated as a mass delete).
+    pub mass_delete_ratio_min_files: usize,
+    /// Parallel chunk reception: max peer sessions used at once (default 4).
+    /// A value of 0 or 1 selects the legacy sequential download path.
+    pub swarm_max_peers: usize,
+    /// Parallel chunk reception: concurrent chunk requests per peer (default 4).
+    /// A value of 0 or 1 selects the legacy sequential download path.
+    pub swarm_chunks_per_peer: usize,
+    /// Parallel chunk reception: total concurrent chunk requests cap (default 16).
+    /// A value of 0 or 1 selects the legacy sequential download path.
+    pub swarm_max_inflight: usize,
+    /// Parallel chunk reception: a single chunk request to a peer that takes
+    /// longer than this is treated as a slow peer and dropped for that download.
+    pub swarm_chunk_timeout_ms: u64,
 }
 
 impl Default for NodeConfig {
@@ -78,6 +106,13 @@ impl Default for NodeConfig {
             api_token: None,
             watch: true,
             connect_timeout_ms: 3000,
+            mass_delete_max_files: DEFAULT_MASS_DELETE_MAX_FILES,
+            mass_delete_max_ratio_percent: DEFAULT_MASS_DELETE_MAX_RATIO_PERCENT,
+            mass_delete_ratio_min_files: DEFAULT_MASS_DELETE_RATIO_MIN_FILES,
+            swarm_max_peers: DEFAULT_SWARM_MAX_PEERS,
+            swarm_chunks_per_peer: DEFAULT_SWARM_CHUNKS_PER_PEER,
+            swarm_max_inflight: DEFAULT_SWARM_MAX_INFLIGHT,
+            swarm_chunk_timeout_ms: DEFAULT_SWARM_CHUNK_TIMEOUT_MS,
         }
     }
 }
@@ -155,6 +190,13 @@ mod tests {
         assert!(c.tailscale_discovery);
         assert_eq!(c.history_limit, 10);
         assert_eq!(c.trash_retention_days, 30);
+        assert_eq!(c.mass_delete_max_files, 20);
+        assert_eq!(c.mass_delete_max_ratio_percent, 25);
+        assert_eq!(c.mass_delete_ratio_min_files, 2);
+        assert_eq!(c.swarm_max_peers, 4);
+        assert_eq!(c.swarm_chunks_per_peer, 4);
+        assert_eq!(c.swarm_max_inflight, 16);
+        assert_eq!(c.swarm_chunk_timeout_ms, 5000);
         c.validate().unwrap();
     }
 

@@ -88,12 +88,16 @@ tide-core ◄── tide-net ◄── tide-node ◄── tide-api ◄── ti
 | F9 | 히스토리 | `versions` 테이블(경로당 기본 10개), `trash` 휴지통(기본 30일)과 복원 |
 | F10 | 선택 동기화 | `.tideignore`(gitignore 문법) + 기기별 `excludes` + `selected_subpaths` |
 | F11 | 읽기전용 공유 | `read_only` 폴더 + `write_requests` 승인/거부 + ACL 전환 |
+| F12 | 초기 합류 보호 | 비어 있지 않은 로컬 폴더로의 합류는 기본 거부(`join_refused`). `preserve_existing` 옵션 시 기존 파일을 `(충돌 - 기기명)` 사본으로 rename 후 합류(`join_preserved_existing`) |
+| F13 | 대량 삭제 가드 | 한 스캔의 삭제가 절대 개수(기본 20) 초과 또는 색인 대비 비율(기본 25%, 삭제 2개 이상) 초과면 보류·상태 API(`pending_mass_delete`)·이벤트, 확인 시 전파 |
+| F14 | 기본 제외 목록 | NAS 메타데이터·OS/오피스 잔여 파일을 내장 기본 제외, `.tideignore` `!` 규칙으로 해제 |
+| F15 | 병렬 청크 수신 | 여러 피어 세션에서 청크를 동시에 당겨오기, 해시 검증·이어받기 유지, 느린/끊긴/손상 피어 제외 후 나머지로 계속 |
 
 ### 2차 (로드맵 — 구현하지 않음)
 - 속도 제한·시간대 스케줄 · 웹훅/알림 · 파일 잠금 · 모바일 사진 백업(native 클라이언트) · 다중 피어 대역폭 분산 · 휴지통 보관 기간 설정 · 감시 폴더 통계 · CLI 패키지 배포·자동 업데이트
 - **패스프레이즈 파생 키(기밀 폴더)**: 링크에 키를 싣지 않고 argon2 등으로 폴더 키를 파생하는 옵션. 이번 범위에서 만들지 않는다.
 - **청크 nonce 재설계**: 아래 §8 알려진 한계.
-- 파일 단위 placeholder 선택 동기화, 델타 인덱스 교환, 청크 GC, 다중 피어 동시 전송, 초대 미수락 상태 영속화, 심볼릭 링크 정책.
+- 파일 단위 placeholder 선택 동기화, 델타 인덱스 교환, 청크 GC, 초대 미수락 상태 영속화, 심볼릭 링크 정책.
 
 ---
 
@@ -170,6 +174,7 @@ Ping / Pong
 - 동기화 루프: 세션마다 tick(기본 500ms) 또는 로컬 epoch 변경 시 `shared_folders`의 `Entries`를 보낸다. `Entries`를 받으면 즉시 로컬 인덱스와 대조해 필요한 다운로드/삭제/병합을 수행한다(당겨오기 방식 — 받는 쪽이 manifest·청크를 요청).
 - `NeedManifest`/`NeedChunk`는 세션의 reader 태스크가 즉시 처리한다(동시 요청/응답 교착 방지). `folder_id`가 `shared_folders`에 없거나 해시 형식이 아니면 `None`으로 응답한다.
 - 요청/응답은 `req_id`와 oneshot 채널로 짝지으며 30초 타임아웃이 있다.
+- 병렬 청크 수신: 한 세션의 요청은 그 세션의 pending 맵(작은 req_id)을 쓰고, 다른 피어 세션에 보내는 swarm 청크 요청은 노드 전역 pending 맵(`pending_requests`, req_id ≥ 2^32)을 쓴다. 요청은 대상 세션의 writer 채널로 직접 보내고 응답은 그 세션의 reader가 전역 맵으로 돌려줘, 세션 메인 루프가 바쁘더라도(예: 상대편 Entries 적용 중) 교착 없이 응답한다. 요청 타임아웃(`swarm_chunk_timeout_ms`, 기본 5초)이나 세션 종료(대기 중 요청을 즉시 실패시킴)로 느린/끊긴 피어를 감지한다.
 
 ### 5.5 초대 링크
 ```
@@ -190,12 +195,15 @@ json = InvitePayload {
 - 파일 해시 = `BLAKE3("tide-file-v1" || size_le || chunk_count_le || [len||chunk_hash]*)`. manifest는 `{file_hash, size, chunk_size, chunks[]}`. 구조 검증(`validate_manifest`)으로 크기·개수·해시 일치를 확인한다.
 - 청크 저장소: `folders/<fid>/chunks/<ha[:2]>/<hash>`에 `nonce(12) || ciphertext || tag(16)` (ChaCha20-Poly1305, 폴더 키). 원자적 쓰기(임시 파일+rename). 수신 청크는 복호화 후 BLAKE3 검증을 통과해야 저장한다.
 - 다운로드: manifest 요청 → 청크별로 저장소에 없으면 `NeedChunk` → 임시 파일 `.tide.tmp.<rand>`에 순서대로 조립(청크마다 해시 검증) → mtime 설정 → rename. 청크 저장소가 영속이므로 중단 후 다시 받을 때 이미 있는 청크는 건너뛴다(청크 단위 이어받기). 진행률은 `transfers`로 노출하고 manifest를 `partials`에 남긴다.
+- **병렬 청크 수신(P1)**: `swarm_max_peers`(기본 4)·`swarm_chunks_per_peer`(기본 4)·`swarm_max_inflight`(기본 16)이 모두 2 이상이면, 폴더를 공유하는 연결된 피어 세션들(initiator 포함, 최대 `max_peers`)을 골라 빠진 고유 청크를 메타데이터의 라운드로빈(최소 in-flight 피어 선택)으로 배분한다. 각 응답 blob은 `put_encrypted_verified`(복호화+BLAKE3)를 통과해야 저장한다. 실패·타임아웃·연결 끊김·검증 실패한 피어는 이 다운로드에서 제외하고 할당했던 청크를 재대기열에 넣으며, 청크를 갖지 않다고 답(`data: None`)한 피어는 그 청크에 대해서만 제외한다. 남은 피어가 없을 때만 오류로 끝난다(다음 tick/Entries에 재시도). 셋 중 하나라도 0/1이면 기존 순차 루프를 그대로 쓴다. 진행 중 피어 수는 `transfers[].parallel_peers`, 제외는 이벤트 `swarm_peer_dropped`로 노출한다. 성능·대역폭·CPU는 미측정이다.
 - **엔트리 비교 규칙**(로컬 L, 원격 R, 같은 경로):
   - 내용·삭제 상태가 같으면 → 버전/기기 메타를 합치고 `synced_hash`를 맞춘다(converge).
   - 로컬이 마지막 동기화 이후 변하지 않음(`L.synced_hash == L.file_hash`) → 원격을 적용(다운로드 또는 삭제).
   - 원격이 변하지 않음(`R.synced_hash == R.file_hash`) → 로컬 유지(상대가 당겨감).
   - 둘 다 변했고 내용이 다름 → **충돌**. 승자 = `(version, device_id)` 사전순 최대(결정적). 승자 내용이 원본 경로에 오고, 패배 쪽 기기가 자기 로컬 파일을 `파일명 (충돌 - 기기명).확장자`로 rename해 새 엔트리로 올린다(승자 기기도 그 사본을 받음). 양쪽 `versions`에 `reason=conflict` 기록, 이벤트 `conflict`.
 - 삭제: 원격 삭제를 적용할 때 로컬 파일은 `trash`로 이동(30일 보관). 경로가 제외 규칙으로 빠지면 삭제를 전파하지 않고 로컬 인덱스 행만 지운다(선택 동기화).
+- **대량 삭제 가드(A2)**: `scan.rs`에서 한 스캔의 삭제 후보를 (a) 같은 스캔에서 새 경로로 추가된 파일과 해시가 같은 것(이동·이름변경)과 (b) 진짜 삭제로 나눈다. (a)는 정상적으로 톰스톤을 만들고, (b)의 개수가 `mass_delete_max_files`(기본 20) 초과 또는 삭제 2개 이상이면서 활성 색인 대비 `mass_delete_max_ratio_percent`(기본 25%) 초과면 톰스톤을 만들지 않고 보류한다. 보류 정보는 `meta` 키 `mass_delete_hold:<folder_id>`에 `PendingMassDelete` JSON으로 저장되어 상태 API의 `folders[].pending_mass_delete`로 보이고, 이벤트 `mass_delete_held`를 남긴다. `allow_mass_delete`(CLI/API 확인)로 다시 스캔하면 톰스톤이 만들어지고 `mass_delete_confirmed` 이벤트와 함께 보류가 지워진다. 파일이 돌아오거나 후보가 임계치 이하가 되면 `mass_delete_cleared`. 삭제 후보 0개인 스캔이 반복되어도 이벤트가 중복되지 않는다(같은 후보 집합이면 이벤트 생략).
+- **초기 합류 보호(A1)**: `join_folder_with_options`는 합류 전에 로컬 폴더를 (기본 제외·기존 `.tideignore` 적용) 순회해 파일이 있으면 기본 거부한다(폴더 행 없음, `join_refused` 이벤트). `preserve_existing=true`이면 각 기존 파일을 `conflict_path_unique`로 `(충돌 - 기기명)` 사본으로 rename한 뒤 합류해 양쪽 파일을 모두 보존한다(`join_preserved_existing` 이벤트). `.tideignore`는 설정 파일로 보고 건드리지 않는다. 초대 거부로 합류가 실패하면 rename을 원래대로 되돌린다(`join_preserve_rolled_back`).
 
 ### 5.7 읽기전용 공유와 쓰기 승인
 - `folder_peers.read_only=true`인 피어가 보낸 `Entries`는 소유자가 통째로 무시한다(읽기전용 피어는 쓰기를 밀어 넣을 수 없다). 읽기(manifest·청크)는 허용한다.
@@ -204,6 +212,7 @@ json = InvitePayload {
 
 ### 5.8 선택 동기화와 Resilio 폴더 채택
 - 제외 규칙: `.tideignore`(gitignore 문법 — `*`, `**`, `?`, `!`, 끝 `/`), 기기별 `excludes`(설정/API), `selected_subpaths`(하위 경로만). 스캔과 원격 적용 모두에서 제외 경로를 건너뛴다. `.tide`·`.sync`·`.tide.tmp.*`/`.tide-tmp*`/`*.tidepart`는 항상 제외.
+- **기본 제외 목록(A3)**: `ignore.rs`의 `DEFAULT_IGNORE_PATTERNS`(`@eaDir`, `\#recycle`, `\#snapshot`, `@SynoResource`, `@tmp`, `.@__thumb`, `.DS_Store`, `Thumbs.db`, `desktop.ini`, `~$*`, `.Spotlight-V100`, `.fseventsd`)을 폴더 matcher에 `.tideignore`보다 먼저 추가한다. gitignore 우선순위(나중 패턴 우선)로 사용자 `.tideignore`의 `!` 규칙(예: `!@eaDir/`)이 기본 목록을 덮어쓴다.
 - **Resilio 채택(확정)**: Resilio 폴더를 tide 폴더로 열면 `.sync/` 디렉터리는 기본 제외(색인·전파·수정 없음)하고 폴더 내용을 새로 전체 색인한다. `.sync/IgnoreList`(구 `/.SyncIgnore`)가 있으면 **1회만** `.tideignore`로 변환한다(기존 `.tideignore`는 덮어쓰지 않고 없는 패턴만 병합). 기존 `*.Conflict` 파일과 `.sync/Archive`는 건드리지 않으며 `*.Conflict`는 일반 파일로 동기화된다. Resilio와 tide를 같은 폴더에 동시에 물리지 않는다. `meta`에 `resilio_import_done:<folder>`로 1회를 보장한다.
 
 ### 5.9 발견
@@ -243,7 +252,7 @@ json = InvitePayload {
 2. 패스프레이즈 파생 키(기밀 폴더) 미구현 — 2차.
 3. 메타데이터(파일명·경로·크기)는 로컬 DB에 평문, 전송 구간만 TLS.
 4. 인덱스 교환은 tick마다 폴더 전체 `Entries`(델타 아님). 큰 폴더 최적화 필요.
-5. 청크 요청 순차 처리, 세션당 동시성 제한, 다중 피어 대역폭 분산 없음.
+5. 청크 수신은 여러 피어에서 병렬로 받는다(§5.6). 다운로드 동안 폴더 스캔 잠금을 계속 잡는 구조는 그대로이며, 대역폭·CPU·속도 수치는 측정하지 않았다.
 6. 청크 GC 없음(오래된 버전·휴지통 정리 후 고아 청크 잔존).
 7. 초대 미수락 상태에서 초대자가 오프라인이면 대기 claim이 메모리에만 있어 프로세스 재시작 시 다시 `join`해야 할 수 있다.
 8. 심볼릭 링크·특수 파일 미동기화. placeholder 선택 동기화 없음. 웹 대시보드는 2초 폴링.
@@ -270,6 +279,13 @@ json = InvitePayload {
 | `api_token` | 없음 | API 베어러 토큰 |
 | `watch` | true | 파일시스템 감시 사용 |
 | `connect_timeout_ms` | 3000 | 연결 타임아웃 |
+| `mass_delete_max_files` | 20 | 대량 삭제 가드: 이 개수를 초과하면 삭제 전파 보류(0=규칙 비활성) |
+| `mass_delete_max_ratio_percent` | 25 | 대량 삭제 가드: 활성 색인 대비 이 비율(%)을 초과하면 보류(0=규칙 비활성) |
+| `mass_delete_ratio_min_files` | 2 | 비율 규칙을 적용할 최소 삭제 개수(단일 삭제는 보류하지 않음) |
+| `swarm_max_peers` | 4 | 병렬 수신: 동시에 쓰는 피어 세션 수(0/1=순차 경로) |
+| `swarm_chunks_per_peer` | 4 | 병렬 수신: 피어당 동시 청크 요청 수(0/1=순차 경로) |
+| `swarm_max_inflight` | 16 | 병렬 수신: 전체 동시 청크 요청 상한(0/1=순차 경로) |
+| `swarm_chunk_timeout_ms` | 5000 | 병렬 수신: 청크 요청 타임아웃 — 초과 시 느린 피어로 보고 제외 |
 
 ---
 

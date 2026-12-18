@@ -102,6 +102,40 @@ async fn rest_api_end_to_end() {
     assert_eq!(files["files"].as_array().unwrap().len(), 1);
     assert_eq!(files["files"][0]["path"], "rest.txt");
 
+    // Rescan via API: no body (dashboard-style), an explicit flag body, and the
+    // confirm-deletes route are all accepted.
+    let (code, body) = tide_api::http_json(
+        aa,
+        "POST",
+        &format!("/api/folders/{fid}/rescan"),
+        None,
+        Some("s3cret"),
+    )
+    .unwrap();
+    assert_eq!(code, 200, "rescan without body: {body}");
+    let rescan: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(rescan["held_deletions"], 0);
+    let (code, body) = tide_api::http_json(
+        aa,
+        "POST",
+        &format!("/api/folders/{fid}/rescan"),
+        Some("{\"allow_mass_delete\":true}"),
+        Some("s3cret"),
+    )
+    .unwrap();
+    assert_eq!(code, 200, "rescan with allow_mass_delete: {body}");
+    let (code, body) = tide_api::http_json(
+        aa,
+        "POST",
+        &format!("/api/folders/{fid}/confirm-deletes"),
+        Some("{}"),
+        Some("s3cret"),
+    )
+    .unwrap();
+    assert_eq!(code, 200, "confirm-deletes: {body}");
+    let confirmed: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(confirmed["ok"], true);
+
     // Create an invite link via API (defaults: one-time, 24h).
     let inv_req = serde_json::json!({}).to_string();
     let (code, body) = tide_api::http_json(

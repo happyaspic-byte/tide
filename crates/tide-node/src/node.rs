@@ -22,7 +22,7 @@ use tide_core::store::ChunkStore;
 use tide_core::{now_ms, now_secs};
 use tide_net::discovery::DiscoveredPeer;
 use tide_net::protocol::Wire;
-use tokio::sync::{mpsc, watch, Mutex as AsyncMutex, OwnedMutexGuard};
+use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex, OwnedMutexGuard};
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 
@@ -49,6 +49,10 @@ pub(crate) struct NodeInner {
     pub discovery: Mutex<DiscoverySnapshot>,
     pub extra_addresses: Mutex<HashSet<String>>,
     pub pending_claims: Mutex<HashMap<String, tide_net::protocol::InviteClaim>>,
+    /// Requests sent to any connected peer session (parallel chunk reception).
+    /// Keyed by a node-wide req_id (>= 2^32, disjoint from per-session ids).
+    pub pending_requests: Mutex<HashMap<u64, (String, oneshot::Sender<Wire>)>>,
+    pub req_seq: AtomicU64,
     pub dialing: Mutex<HashSet<String>>,
     pub dial_cooldown: Mutex<HashMap<String, i64>>,
     pub stats: Stats,
@@ -79,9 +83,14 @@ pub(crate) enum SessionCmd {
 pub(crate) struct SessionRegistryEntry {
     pub conn_id: u64,
     pub peer_id: String,
+    pub peer_name: String,
     pub canonical: bool,
     pub cmd_tx: mpsc::Sender<SessionCmd>,
+    /// Raw wire writer of this session (used for cross-session chunk requests
+    /// without going through the session's main loop).
+    pub write_tx: mpsc::Sender<Wire>,
     pub connected_addr: Option<String>,
+    pub shared_folders: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -94,8 +103,41 @@ pub struct TransferInfo {
     pub done_chunks: usize,
     pub total_bytes: u64,
     pub done_bytes: u64,
+    /// Number of peers currently taking part in this download (1 = sequential
+    /// single-peer or legacy path; >1 = parallel swarm reception).
+    #[serde(default)]
+    pub parallel_peers: usize,
     pub started_ms: i64,
     pub updated_ms: i64,
+}
+
+/// A local deletion run held back by the mass-delete guard until the user
+/// confirms it (`--allow-mass-delete` / confirm API). Stored in the `meta`
+/// table under `mass_delete_hold:<folder_id>` and exposed in the status API.
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct PendingMassDelete {
+    pub folder_id: String,
+    pub count: usize,
+    pub indexed_files: usize,
+    pub ratio_percent: u32,
+    pub max_files: usize,
+    pub max_ratio_percent: u32,
+    pub reason: String,
+    pub sample_paths: Vec<String>,
+    pub created_ms: i64,
+}
+
+impl PendingMassDelete {
+    pub fn meta_key(folder_id: &str) -> String {
+        format!("mass_delete_hold:{folder_id}")
+    }
+}
+
+pub(crate) fn read_mass_delete_hold(db: &Db, folder_id: &str) -> Option<PendingMassDelete> {
+    db.get_meta(&PendingMassDelete::meta_key(folder_id))
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str::<PendingMassDelete>(&s).ok())
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
@@ -122,6 +164,9 @@ pub struct FolderStatus {
     pub created_at: i64,
     pub chunk_size: u32,
     pub peers: Vec<FolderPeer>,
+    /// Set when a scan's deletions were held back by the mass-delete guard.
+    #[serde(default)]
+    pub pending_mass_delete: Option<PendingMassDelete>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -180,6 +225,8 @@ pub struct ScanStats {
     pub removed: usize,
     pub unchanged: usize,
     pub skipped: usize,
+    /// Deletions held back by the mass-delete guard (not yet propagated).
+    pub held_deletions: usize,
 }
 
 pub struct NodeHandle {
@@ -246,6 +293,8 @@ impl Node {
             discovery: Mutex::new(DiscoverySnapshot::default()),
             extra_addresses: Mutex::new(HashSet::new()),
             pending_claims: Mutex::new(HashMap::new()),
+            pending_requests: Mutex::new(HashMap::new()),
+            req_seq: AtomicU64::new(1u64 << 32),
             dialing: Mutex::new(HashSet::new()),
             dial_cooldown: Mutex::new(HashMap::new()),
             stats: Stats::default(),
@@ -505,6 +554,12 @@ impl Node {
 
     /// Rescan one folder: diff disk vs index, update chunks/journal/history.
     pub async fn rescan_folder(&self, id: &str) -> Result<ScanStats> {
+        self.rescan_folder_with(id, false).await
+    }
+
+    /// Rescan one folder. With `allow_mass_delete` the mass-delete guard is
+    /// bypassed for this scan (explicit user confirmation).
+    pub async fn rescan_folder_with(&self, id: &str, allow_mass_delete: bool) -> Result<ScanStats> {
         let folder = self.require_folder(id)?;
         let guard = self.lock_scan(id).await;
         let node = self.clone();
@@ -512,7 +567,7 @@ impl Node {
         let (stats, changed) =
             tokio::task::spawn_blocking(move || -> Result<(ScanStats, Vec<String>)> {
                 let _guard = guard;
-                crate::scan::scan_folder_blocking(&node, &folder2)
+                crate::scan::scan_folder_blocking(&node, &folder2, allow_mass_delete)
             })
             .await
             .map_err(|e| TideError::input(format!("scan task failed: {e}")))??;
@@ -524,6 +579,11 @@ impl Node {
             self.note_readonly_changes(&folder, &changed);
         }
         Ok(stats)
+    }
+
+    /// Confirm a held mass deletion: rescan the folder and propagate deletions.
+    pub async fn confirm_mass_delete(&self, id: &str) -> Result<ScanStats> {
+        self.rescan_folder_with(id, true).await
     }
 
     // ---------- invites ----------
@@ -652,10 +712,32 @@ impl Node {
     }
 
     /// Join a folder shared by another device through an invite link.
+    /// Refuses when the target local folder is not empty (see
+    /// [`Node::join_folder_with_options`]).
+    pub async fn join_folder(&self, link: &str, path: &Path, name: Option<&str>) -> Result<Folder> {
+        self.join_folder_with_options(link, path, name, false).await
+    }
+
+    /// Join a folder shared by another device through an invite link.
+    ///
+    /// A1 initial-join protection:
+    /// - The default (`preserve_existing == false`) refuses to join when the
+    ///   local folder already contains files, so existing files can never be
+    ///   overwritten without a backup. A `join_refused` event is recorded.
+    /// - With `preserve_existing == true`, every pre-existing local file is
+    ///   first renamed to a unique `(충돌 - 기기명)` copy (both sides kept) and
+    ///   the join proceeds. A `join_preserved_existing` event is recorded.
+    ///
     /// Performs an immediate handshake so expired/used/revoked links fail
     /// synchronously; if the inviter is merely offline the folder is kept and
     /// the claim is retried by the dial loop.
-    pub async fn join_folder(&self, link: &str, path: &Path, name: Option<&str>) -> Result<Folder> {
+    pub async fn join_folder_with_options(
+        &self,
+        link: &str,
+        path: &Path,
+        name: Option<&str>,
+        preserve_existing: bool,
+    ) -> Result<Folder> {
         tracing::info!(
             link = %tide_core::mask::mask_invite_link(link),
             "joining folder via invite link"
@@ -681,6 +763,33 @@ impl Node {
                 "{} is not a directory",
                 path_buf.display()
             )));
+        }
+
+        // A1: initial-join protection for non-empty local folders.
+        let existing_matcher = tide_core::ignore::IgnoreMatcher::load(&path_buf, &[]);
+        let existing_files = collect_existing_local_files(&path_buf, &existing_matcher);
+        if !existing_files.is_empty() && !preserve_existing {
+            let sample: Vec<String> = existing_files.iter().take(5).cloned().collect();
+            let msg = format!(
+                "로컬 폴더가 비어 있지 않아 합류를 거부했습니다 ({}개 기존 파일: {}{}). 기존 파일을 충돌 사본으로 보존하며 합류하려면 --preserve-existing 옵션을 사용하세요",
+                existing_files.len(),
+                sample.join(", "),
+                if existing_files.len() > sample.len() {
+                    " 등"
+                } else {
+                    ""
+                }
+            );
+            tracing::warn!("join refused: {msg}");
+            {
+                let db = self.inner.db.lock().unwrap();
+                let _ = db.add_event(None, "join_refused", &format!("합류 거부: {msg}"));
+            }
+            return Err(TideError::input(msg));
+        }
+        let mut preserved: Vec<(String, String)> = Vec::new();
+        if preserve_existing && !existing_files.is_empty() {
+            preserved = preserve_existing_files(&path_buf, &self.device_name(), &existing_files)?;
         }
         let folder_name = name
             .map(|s| s.trim().to_string())
@@ -719,6 +828,34 @@ impl Node {
                     "초대 링크로 폴더 합류: {} (초대한 기기 {})",
                     folder.name, payload.inviter_name
                 ),
+            );
+            if !preserved.is_empty() {
+                let sample: Vec<String> = preserved
+                    .iter()
+                    .take(5)
+                    .map(|(orig, copy)| format!("{orig} → {copy}"))
+                    .collect();
+                let _ = db.add_event(
+                    Some(&folder.id),
+                    "join_preserved_existing",
+                    &format!(
+                        "기존 로컬 파일 {}개를 충돌 사본으로 보존하고 합류: {}{}",
+                        preserved.len(),
+                        sample.join(", "),
+                        if preserved.len() > sample.len() {
+                            " 등"
+                        } else {
+                            ""
+                        }
+                    ),
+                );
+            }
+        }
+        if !preserved.is_empty() {
+            tracing::info!(
+                folder = %folder.id,
+                count = preserved.len(),
+                "preserved existing local files as conflict copies before joining"
             );
         }
         std::fs::create_dir_all(self.inner.folders_root.join(&folder.id).join("chunks"))?;
@@ -770,6 +907,28 @@ impl Node {
                     let _ = db.remove_folder(&folder.id);
                 }
                 self.inner.watchers.lock().unwrap().remove(&folder.id);
+                // If we renamed pre-existing local files for a preserve-existing
+                // join that was refused, put their original names back.
+                if !preserved.is_empty() {
+                    let leftover = restore_preserved_files(&path_buf, &preserved);
+                    let msg = if leftover.is_empty() {
+                        format!(
+                            "합류 거부({reason})로 기존 로컬 파일 {}개의 이름을 원래대로 되돌렸습니다",
+                            preserved.len()
+                        )
+                    } else {
+                        format!(
+                            "합류 거부({reason}) 후 일부 기존 파일을 원래 이름으로 되돌리지 못했습니다: {}",
+                            leftover
+                                .iter()
+                                .map(|(o, c)| format!("{c} → {o}"))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )
+                    };
+                    tracing::warn!("{msg}");
+                    self.add_event(None, "join_preserve_rolled_back", &msg);
+                }
                 return Err(TideError::Invite(reason));
             }
             Ok(Err(_)) | Err(_) => {
@@ -1108,6 +1267,15 @@ impl Node {
         self.inner.transfers.lock().unwrap().remove(&key);
     }
 
+    /// Update the number of peers currently taking part in a download.
+    pub(crate) fn transfer_set_peers(&self, folder_id: &str, path: &str, parallel_peers: usize) {
+        let key = format!("{folder_id}:{path}");
+        if let Some(t) = self.inner.transfers.lock().unwrap().get_mut(&key) {
+            t.parallel_peers = parallel_peers;
+            t.updated_ms = now_ms();
+        }
+    }
+
     // ---------- sessions ----------
 
     pub fn send_to_peer(&self, device_id: &str, wire: Wire) -> bool {
@@ -1129,6 +1297,107 @@ impl Node {
         for tx in txs {
             let _ = tx.try_send(SessionCmd::SendWire(wire.clone()));
         }
+    }
+
+    /// Send a request frame to any connected peer session and wait for its
+    /// response. Responses are routed back by that session's reader task via
+    /// the node-wide pending map, so the peer's main loop can be busy while it
+    /// still serves chunk requests (and vice versa).
+    pub(crate) async fn request_from_peer(
+        &self,
+        peer_id: &str,
+        timeout_ms: u64,
+        build: impl FnOnce(u64) -> Wire,
+    ) -> Result<Wire> {
+        let wire_tx = {
+            let sessions = self.inner.sessions.lock().unwrap();
+            sessions.get(peer_id).map(|s| s.write_tx.clone())
+        };
+        let Some(wire_tx) = wire_tx else {
+            return Err(TideError::protocol("peer session is not connected"));
+        };
+        let req_id = self.inner.req_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let (tx, rx) = oneshot::channel();
+        self.inner
+            .pending_requests
+            .lock()
+            .unwrap()
+            .insert(req_id, (peer_id.to_string(), tx));
+        // Removes the pending entry if this future is dropped or returns
+        // without a response (task abort, timeout, send failure).
+        struct PendingGuard<'a> {
+            node: &'a Node,
+            req_id: u64,
+        }
+        impl Drop for PendingGuard<'_> {
+            fn drop(&mut self) {
+                self.node
+                    .inner
+                    .pending_requests
+                    .lock()
+                    .unwrap()
+                    .remove(&self.req_id);
+            }
+        }
+        let _guard = PendingGuard { node: self, req_id };
+        if wire_tx.send(build(req_id)).await.is_err() {
+            return Err(TideError::protocol("session writer closed"));
+        }
+        match tokio::time::timeout(Duration::from_millis(timeout_ms.max(1)), rx).await {
+            Ok(Ok(w)) => Ok(w),
+            Ok(Err(_)) => Err(TideError::protocol(
+                "session closed while waiting for response",
+            )),
+            Err(_) => Err(TideError::protocol("request timed out")),
+        }
+    }
+
+    /// Wake (fail) all cross-session requests waiting on `peer_id` so a
+    /// parallel download drops a disconnected peer immediately.
+    pub(crate) fn fail_pending_requests_for(&self, peer_id: &str) {
+        let mut map = self.inner.pending_requests.lock().unwrap();
+        map.retain(|_, (pid, _)| pid != peer_id);
+    }
+
+    /// Connected peers that share `folder_id`: the initiator first, then the
+    /// rest sorted by device id, capped at `max_peers`. Used to spread one
+    /// file's chunk requests across several peers (P1).
+    pub(crate) fn swarm_peers_for_folder(
+        &self,
+        folder_id: &str,
+        initiator_peer_id: &str,
+        max_peers: usize,
+    ) -> Vec<crate::swarm::SwarmPeer> {
+        if max_peers == 0 {
+            return Vec::new();
+        }
+        let sessions = self.inner.sessions.lock().unwrap();
+        let shares = |s: &SessionRegistryEntry| s.shared_folders.iter().any(|f| f == folder_id);
+        let mut out: Vec<crate::swarm::SwarmPeer> = Vec::new();
+        if let Some(s) = sessions.get(initiator_peer_id) {
+            if shares(s) {
+                out.push(crate::swarm::SwarmPeer {
+                    peer_id: s.peer_id.clone(),
+                    peer_name: s.peer_name.clone(),
+                });
+            }
+        }
+        let mut others: Vec<&SessionRegistryEntry> = sessions
+            .values()
+            .filter(|s| s.peer_id != initiator_peer_id && shares(s))
+            .collect();
+        others.sort_by(|a, b| a.peer_id.cmp(&b.peer_id));
+        for s in others {
+            if out.len() >= max_peers {
+                break;
+            }
+            out.push(crate::swarm::SwarmPeer {
+                peer_id: s.peer_id.clone(),
+                peer_name: s.peer_name.clone(),
+            });
+        }
+        out.truncate(max_peers);
+        out
     }
 
     pub fn connected_peer_ids(&self) -> Vec<String> {
@@ -1167,13 +1436,15 @@ impl Node {
         true
     }
 
-    pub(crate) fn unregister_session(&self, peer_id: &str, conn_id: u64) {
+    pub(crate) fn unregister_session(&self, peer_id: &str, conn_id: u64) -> bool {
         let mut sessions = self.inner.sessions.lock().unwrap();
         if let Some(s) = sessions.get(peer_id) {
             if s.conn_id == conn_id {
                 sessions.remove(peer_id);
+                return true;
             }
         }
+        false
     }
 
     /// Is some live session already attached to this dialable address?
@@ -1309,6 +1580,7 @@ impl Node {
                 .map(|f| {
                     let (files, tombstones) = db.count_entries(&f.id).unwrap_or((0, 0));
                     let peers = db.list_folder_peers(&f.id).unwrap_or_default();
+                    let pending_mass_delete = read_mass_delete_hold(&db, &f.id);
                     FolderStatus {
                         id: f.id.clone(),
                         name: f.name,
@@ -1322,6 +1594,7 @@ impl Node {
                         created_at: f.created_at,
                         chunk_size: f.chunk_size,
                         peers,
+                        pending_mass_delete,
                     }
                 })
                 .collect();
@@ -1416,4 +1689,91 @@ impl Node {
             );
         }
     }
+}
+
+/// A1: regular files already present under a join target that would take part
+/// in sync (built-in default ignores and an existing `.tideignore` are
+/// respected; `.tideignore` itself is treated as configuration, not data).
+fn collect_existing_local_files(
+    root: &Path,
+    matcher: &tide_core::ignore::IgnoreMatcher,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack: Vec<(PathBuf, String)> = vec![(root.to_path_buf(), String::new())];
+    while let Some((dir, rel_dir)) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            let name = entry.file_name().to_string_lossy().to_string();
+            let rel = if rel_dir.is_empty() {
+                name
+            } else {
+                format!("{rel_dir}/{name}")
+            };
+            if ft.is_dir() {
+                if matcher.is_ignored(&rel, true) {
+                    continue;
+                }
+                stack.push((entry.path(), rel));
+            } else if ft.is_file() {
+                if rel == ".tideignore" || matcher.is_ignored(&rel, false) {
+                    continue;
+                }
+                out.push(rel);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// A1: rename every pre-existing local file to a unique `(충돌 - 기기명)` copy
+/// so that neither the local files nor the remote files are overwritten when
+/// the two sides meet at the original paths. Both sides end up with both sets.
+/// A1: undo [`preserve_existing_files`] after a refused join (orig path still free).
+/// Returns the pairs that could not be restored.
+fn restore_preserved_files(root: &Path, preserved: &[(String, String)]) -> Vec<(String, String)> {
+    let mut leftover = Vec::new();
+    for (orig, copy) in preserved {
+        let copy_path = root.join(copy);
+        let orig_path = root.join(orig);
+        if copy_path.is_file()
+            && !orig_path.exists()
+            && std::fs::rename(&copy_path, &orig_path).is_ok()
+        {
+            continue;
+        }
+        leftover.push((orig.clone(), copy.clone()));
+    }
+    leftover
+}
+
+fn preserve_existing_files(
+    root: &Path,
+    device_name: &str,
+    files: &[String],
+) -> Result<Vec<(String, String)>> {
+    let mut moved = Vec::new();
+    for rel in files {
+        let src = root.join(rel);
+        if !src.is_file() {
+            continue;
+        }
+        let exists = |cand: &str| root.join(cand).exists();
+        let cname = tide_core::conflict::conflict_path_unique(rel, device_name, exists);
+        let dst = root.join(&cname);
+        match std::fs::rename(&src, &dst) {
+            Ok(()) => {}
+            Err(_) => {
+                std::fs::copy(&src, &dst)?;
+                std::fs::remove_file(&src)?;
+            }
+        }
+        moved.push((rel.clone(), cname));
+    }
+    Ok(moved)
 }

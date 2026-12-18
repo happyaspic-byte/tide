@@ -315,6 +315,12 @@ impl Db {
         Ok(())
     }
 
+    pub fn delete_meta(&self, key: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM meta WHERE key = ?1", params![key])?;
+        Ok(())
+    }
+
     // ---- folders ----
     fn row_to_folder(r: &Row<'_>) -> rusqlite::Result<Folder> {
         let key_blob: Vec<u8> = r.get(3)?;
