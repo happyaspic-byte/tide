@@ -1,0 +1,403 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>tide — 파일 동기화 관리</title>
+<style>
+  :root {
+    --bg: #0b1220; --panel: #111b2e; --panel2: #16233c; --line: #223355;
+    --text: #e8eef9; --muted: #8fa3c4; --accent: #4ea1ff; --accent2: #39d0a8;
+    --warn: #ffb547; --danger: #ff6b6b; --radius: 12px;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+    font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "Apple SD Gothic Neo", "Noto Sans KR", sans-serif; }
+  header { padding: 18px 24px; border-bottom: 1px solid var(--line); display: flex; flex-wrap: wrap; gap: 16px; align-items: center; justify-content: space-between; }
+  h1 { margin: 0; font-size: 20px; letter-spacing: .5px; }
+  h1 span { color: var(--accent); }
+  .dev { color: var(--muted); font-size: 13px; }
+  .dev b { color: var(--text); font-weight: 600; }
+  main { max-width: 1200px; margin: 0 auto; padding: 20px 24px 60px; display: grid; grid-template-columns: repeat(12, 1fr); gap: 16px; }
+  section { grid-column: span 12; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 16px 18px; }
+  @media (min-width: 900px) { section.half { grid-column: span 6; } }
+  section h2 { margin: 0 0 12px; font-size: 15px; color: var(--muted); font-weight: 600; display: flex; justify-content: space-between; align-items: center; }
+  .badge { display: inline-block; padding: 1px 8px; border-radius: 99px; font-size: 12px; border: 1px solid var(--line); color: var(--muted); }
+  .badge.ok { color: var(--accent2); border-color: #1d5e4f; background: #0e2a24; }
+  .badge.warn { color: var(--warn); border-color: #5d4a1d; background: #2a2210; }
+  .badge.ro { color: var(--accent); border-color: #274a7a; background: #10203a; }
+  .stats { display: flex; flex-wrap: wrap; gap: 22px; }
+  .stat .n { font-size: 20px; font-weight: 700; }
+  .stat .l { color: var(--muted); font-size: 12px; }
+  .card { background: var(--panel2); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; margin-bottom: 10px; }
+  .card:last-child { margin-bottom: 0; }
+  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .between { justify-content: space-between; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+  .muted { color: var(--muted); }
+  .path { color: var(--muted); font-size: 12px; word-break: break-all; }
+  button { background: var(--accent); color: #06101f; border: 0; border-radius: 8px; padding: 6px 12px; font-weight: 600; cursor: pointer; font-size: 13px; }
+  button:hover { filter: brightness(1.08); }
+  button.ghost { background: transparent; color: var(--accent); border: 1px solid var(--line); font-weight: 500; }
+  button.danger { background: transparent; color: var(--danger); border: 1px solid #5a2a2a; font-weight: 500; }
+  button.ok { background: var(--accent2); }
+  button:disabled { opacity: .5; cursor: default; }
+  input[type=text] { background: #0c1628; border: 1px solid var(--line); color: var(--text); border-radius: 8px; padding: 7px 10px; font-size: 13px; flex: 1; min-width: 160px; }
+  input[type=checkbox] { accent-color: var(--accent); }
+  label.chk { color: var(--muted); font-size: 13px; display: inline-flex; gap: 5px; align-items: center; }
+  form.inline { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+  .bar { height: 6px; background: #0c1628; border-radius: 99px; overflow: hidden; margin-top: 6px; }
+  .bar > i { display: block; height: 100%; background: linear-gradient(90deg, var(--accent), var(--accent2)); }
+  .events { max-height: 320px; overflow: auto; }
+  .event { padding: 6px 0; border-bottom: 1px dashed var(--line); font-size: 13px; display: flex; gap: 10px; }
+  .event:last-child { border-bottom: 0; }
+  .event time { color: var(--muted); white-space: nowrap; font-size: 12px; }
+  .k-conflict { color: var(--warn); }
+  .k-error { color: var(--danger); }
+  .k-peer_connected, .k-peer_disconnected { color: var(--accent); }
+  .toast { position: fixed; right: 20px; bottom: 20px; background: #16233c; border: 1px solid var(--line); padding: 10px 14px; border-radius: 10px; max-width: 480px; display: none; z-index: 9; white-space: pre-wrap; word-break: break-all; }
+  .toast.show { display: block; }
+  .toast.err { border-color: #6b2d2d; color: #ffb3b3; }
+  code { background: #0c1628; padding: 1px 5px; border-radius: 5px; }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>tide <span>파일 동기화</span></h1>
+    <div class="dev" id="devline">불러오는 중…</div>
+  </div>
+  <div class="row">
+    <span class="badge" id="discBadge">발견: —</span>
+    <span class="badge ok" id="verBadge">v—</span>
+  </div>
+</header>
+
+<main>
+  <section>
+    <h2>상태</h2>
+    <div class="stats" id="stats"></div>
+  </section>
+
+  <section class="half">
+    <h2>진행 중인 전송</h2>
+    <div id="transfers" class="muted">없음</div>
+  </section>
+
+  <section class="half">
+    <h2>쓰기 승인 대기 <span class="badge warn" id="reqCount">0</span></h2>
+    <div id="requests" class="muted">없음</div>
+  </section>
+
+  <section>
+    <h2>폴더 <button class="ghost" onclick="poll()">새로고침</button></h2>
+    <div id="folders" class="muted">폴더 없음</div>
+    <form class="inline" onsubmit="addFolder(event)">
+      <input type="text" id="newFolderPath" placeholder="추가할 폴더 경로 (예: /home/user/Docs)">
+      <input type="text" id="newFolderName" placeholder="이름 (선택)">
+      <button type="submit">폴더 추가</button>
+    </form>
+  </section>
+
+  <section class="half">
+    <h2>초대 링크로 합류</h2>
+    <form class="inline" onsubmit="joinFolder(event)">
+      <input type="text" id="joinLink" placeholder="tide://invite/…">
+      <input type="text" id="joinPath" placeholder="저장할 로컬 폴더 경로">
+      <button type="submit">합류</button>
+    </form>
+    <p class="muted" style="margin:8px 0 0">초대 링크는 만료·1회용이 기본이며, 안에는 폴더 키와 읽기전용 여부가 서명되어 있습니다.</p>
+  </section>
+
+  <section class="half">
+    <h2>피어</h2>
+    <div id="peers" class="muted">없음</div>
+    <form class="inline" onsubmit="addPeer(event)">
+      <input type="text" id="peerAddr" placeholder="수동 피어 주소 host:port (예: 100.64.0.3:7654)">
+      <button type="submit">주소 추가</button>
+    </form>
+  </section>
+
+  <section class="half">
+    <h2>휴지통</h2>
+    <div id="trash" class="muted">비어 있음</div>
+  </section>
+
+  <section>
+    <h2>이벤트</h2>
+    <div id="events" class="events muted">없음</div>
+  </section>
+
+  <section id="historyPanel" style="display:none">
+    <h2>히스토리 <span id="historyTitle" class="muted mono"></span></h2>
+    <div id="history" class="muted"></div>
+  </section>
+</main>
+
+<div class="toast" id="toast"></div>
+
+<script>
+let state = null;
+let historyCtx = null;
+const API_TOKEN = new URLSearchParams(location.search).get('token') || '';
+
+function esc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+function fmtTime(ms) {
+  if (!ms) return '';
+  const d = new Date(ms);
+  return d.toLocaleString('ko-KR', {hour12:false});
+}
+function fmtBytes(n) {
+  n = Number(n) || 0;
+  if (n < 1024) return n + ' B';
+  if (n < 1048576) return (n/1024).toFixed(1) + ' KB';
+  if (n < 1073741824) return (n/1048576).toFixed(1) + ' MB';
+  return (n/1073741824).toFixed(2) + ' GB';
+}
+function toast(msg, err) {
+  const el = document.getElementById('toast');
+  el.textContent = msg; el.className = 'toast show' + (err ? ' err' : '');
+  clearTimeout(el._t); el._t = setTimeout(() => el.className = 'toast', 5000);
+}
+async function api(method, path, body) {
+  const opts = { method, headers: {} };
+  if (API_TOKEN) { opts.headers['Authorization'] = 'Bearer ' + API_TOKEN; }
+  if (body !== undefined) { opts.headers['Content-Type'] = 'application/json'; opts.body = JSON.stringify(body); }
+  const res = await fetch('/api' + path, opts);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const msg = (data.error && data.error.message) || ('HTTP ' + res.status);
+    throw new Error(msg);
+  }
+  return data;
+}
+
+async function poll() {
+  try {
+    state = await api('GET', '/status');
+    render();
+    if (historyCtx) loadHistory(historyCtx);
+  } catch (e) {
+    document.getElementById('devline').textContent = 'API 오류: ' + e.message;
+  }
+}
+
+function render() {
+  const s = state;
+  document.getElementById('devline').innerHTML =
+    `<b>${esc(s.device_name)}</b> · <span class="mono">${esc(s.device_id.slice(0,16))}…</span> · listen <span class="mono">${esc(s.listen_addr || '-')}</span> · API <span class="mono">${esc(s.api_addr || '-')}</span>`;
+  document.getElementById('verBadge').textContent = 'v' + s.version;
+  const d = s.discovery || {};
+  const db = document.getElementById('discBadge');
+  if (d.tailscale_available) { db.textContent = 'Tailscale 피어 ' + (d.peers || []).filter(p => p.online).length + '대 온라인'; db.className = 'badge ok'; }
+  else { db.textContent = 'Tailscale 미사용' + (d.manual_peers && d.manual_peers.length ? ' · 수동 ' + d.manual_peers.length : ''); db.className = 'badge'; }
+
+  const st = s.stats || {};
+  document.getElementById('stats').innerHTML = `
+    <div class="stat"><div class="n">${s.folders.length}</div><div class="l">폴더</div></div>
+    <div class="stat"><div class="n">${s.folders.reduce((a,f)=>a+f.files,0)}</div><div class="l">동기화 파일</div></div>
+    <div class="stat"><div class="n">${s.peers.filter(p=>p.connected).length}/${s.peers.length}</div><div class="l">연결된 피어</div></div>
+    <div class="stat"><div class="n">${st.chunks_served}</div><div class="l">보낸 청크</div></div>
+    <div class="stat"><div class="n">${st.chunks_received}</div><div class="l">받은 청크</div></div>
+    <div class="stat"><div class="n">${fmtBytes((st.bytes_received||0) + (st.bytes_served||0))}</div><div class="l">누적 전송량</div></div>
+  `;
+
+  const tr = s.transfers || [];
+  document.getElementById('transfers').innerHTML = tr.length ? tr.map(t => {
+    const pct = t.total_chunks ? Math.round(t.done_chunks*100/t.total_chunks) : 0;
+    return `<div class="card">
+      <div class="row between"><b>${esc(t.path)}</b><span class="badge ${t.direction==='download'?'ro':'ok'}">${t.direction==='download'?'받는 중':'보내는 중'} · ${esc(t.peer||'')}</span></div>
+      <div class="bar"><i style="width:${pct}%"></i></div>
+      <div class="muted" style="font-size:12px">청크 ${t.done_chunks}/${t.total_chunks} · ${fmtBytes(t.done_bytes)} / ${fmtBytes(t.total_bytes)} (${pct}%)</div>
+    </div>`;
+  }).join('') : '<span class="muted">없음</span>';
+
+  document.getElementById('reqCount').textContent = (s.pending_write_requests||0);
+
+  const foldersEl = document.getElementById('folders');
+  foldersEl.innerHTML = s.folders.length ? s.folders.map(f => `
+    <div class="card">
+      <div class="row between">
+        <div>
+          <b>${esc(f.name)}</b>
+          <span class="badge ${f.read_only?'ro':'ok'}">${f.read_only?'읽기전용':'읽기/쓰기'}</span>
+          <span class="badge">${f.role==='owner'?'내 폴더':'공유받음'}</span>
+          ${f.excludes.length ? `<span class="badge warn">제외 ${f.excludes.length}</span>` : ''}
+        </div>
+        <div class="row">
+          <button class="ghost" onclick="rescan('${f.id}')">다시 스캔</button>
+          ${f.role==='owner' ? `<button class="ghost" onclick="invite('${f.id}', false)">초대 링크</button><button class="ghost" onclick="invite('${f.id}', true)">읽기전용 초대</button>` : ''}
+          <button class="danger" onclick="removeFolder('${f.id}', '${esc(f.name)}')">제거</button>
+        </div>
+      </div>
+      <div class="path">${esc(f.path)}</div>
+      <div class="muted" style="font-size:12px;margin-top:4px">파일 ${f.files} · 삭제 기록 ${f.tombstones} · 청크 ${f.chunk_size} B · 폴더 ID <span class="mono">${esc(f.id)}</span></div>
+      ${f.peers.length ? `<div class="muted" style="font-size:12px;margin-top:4px">공유 피어: ${f.peers.map(p=>esc(p.device_name)+(p.read_only?' 🔒':'')).join(', ')}</div>` : ''}
+    </div>`).join('') : '<span class="muted">폴더 없음</span>';
+
+  // pending requests from events/status
+  loadRequests();
+
+  document.getElementById('peers').innerHTML = (s.peers.length ? s.peers.map(p => `
+    <div class="card row between">
+      <div>
+        <b>${esc(p.device_name)}</b> <span class="badge ${p.connected?'ok':''}">${p.connected?'연결됨':'오프라인'}</span>
+        <div class="mono muted">${esc(p.device_id.slice(0,24))}… · ${esc(p.address || '주소 없음')}</div>
+      </div>
+      <div class="row">
+        <button class="danger" onclick="removePeer('${p.device_id}')">제거</button>
+      </div>
+    </div>`).join('') : '<span class="muted">없음</span>')
+    + (d.peers && d.peers.length ? `<div class="muted" style="margin-top:8px;font-size:12px">Tailscale: ${d.peers.map(p=>esc(p.name)+(p.online?' ✓':'')+' ('+esc(p.address)+')').join(', ')}</div>` : '')
+    + (d.tailscale_error && !d.tailscale_available && d.tailscale_error !== 'disabled' ? `<div class="muted" style="font-size:12px">발견 상태: ${esc(d.tailscale_error)}</div>` : '');
+
+  const evs = (s.recent_events || []).slice().reverse();
+  document.getElementById('events').innerHTML = evs.length ? evs.map(e => `
+    <div class="event">
+      <time>${fmtTime(e.ts)}</time>
+      <span class="k-${esc(e.kind)}">${esc(e.kind)}</span>
+      <span>${esc(e.message)}${e.folder_id ? ` <span class="muted mono">[${esc(e.folder_id.slice(0,8))}]</span>` : ''}</span>
+    </div>`).join('') : '<span class="muted">없음</span>';
+
+  loadTrash();
+}
+
+async function loadRequests() {
+  try {
+    const data = await api('GET', '/requests?state=pending');
+    const reqs = data.requests || [];
+    document.getElementById('reqCount').textContent = reqs.length;
+    document.getElementById('requests').innerHTML = reqs.length ? reqs.map(r => `
+      <div class="card">
+        <div class="row between">
+          <div><b>${esc(r.device_name)}</b> · <span class="mono">${esc(r.path)}</span></div>
+          <div class="row">
+            <button class="ok" onclick="decide('${esc(r.folder_id)}','${esc(r.id)}', true)">승인</button>
+            <button class="danger" onclick="decide('${esc(r.folder_id)}','${esc(r.id)}', false)">거부</button>
+          </div>
+        </div>
+        <div class="muted" style="font-size:12px">${fmtTime(r.created_at)} · 폴더 <span class="mono">${esc(r.folder_id.slice(0,8))}</span></div>
+      </div>`).join('') : '<span class="muted">없음</span>';
+  } catch (e) { /* ignore */ }
+}
+
+async function loadTrash() {
+  try {
+    const data = await api('GET', '/trash');
+    const tr = data.trash || [];
+    document.getElementById('trash').innerHTML = tr.length ? tr.map(t => `
+      <div class="card row between">
+        <div>
+          <b>${esc(t.orig_path)}</b>
+          <div class="muted" style="font-size:12px">${fmtTime(t.deleted_at)} 삭제 · ${fmtBytes(t.size)} · <span class="mono">${esc(t.deleted_by.slice(0,12))}</span></div>
+        </div>
+        <button class="ghost" onclick="restoreTrash(${t.id})">복원</button>
+      </div>`).join('') : '<span class="muted">비어 있음</span>';
+  } catch (e) { /* ignore */ }
+}
+
+async function addFolder(ev) {
+  ev.preventDefault();
+  const path = document.getElementById('newFolderPath').value.trim();
+  const name = document.getElementById('newFolderName').value.trim();
+  if (!path) return;
+  try {
+    await api('POST', '/folders', { path, name: name || null });
+    document.getElementById('newFolderPath').value = '';
+    document.getElementById('newFolderName').value = '';
+    toast('폴더 추가됨: ' + path);
+    poll();
+  } catch (e) { toast('폴더 추가 실패: ' + e.message, true); }
+}
+
+async function removeFolder(id, name) {
+  if (!confirm(`'${name}' 폴더를 tide에서 제거할까요? (로컬 파일은 그대로 남습니다)`)) return;
+  try { await api('DELETE', '/folders/' + id); toast('폴더 제거됨'); poll(); }
+  catch (e) { toast('제거 실패: ' + e.message, true); }
+}
+
+async function rescan(id) {
+  try { const r = await api('POST', '/folders/' + id + '/rescan'); toast(`다시 스캔: 추가 ${r.added} · 변경 ${r.changed} · 삭제 ${r.removed}`); poll(); }
+  catch (e) { toast('스캔 실패: ' + e.message, true); }
+}
+
+async function invite(id, readOnly) {
+  try {
+    const info = await api('POST', '/folders/' + id + '/invite', { read_only: readOnly, one_time: true });
+    const ok = await navigator.clipboard && navigator.clipboard.writeText(info.link).then(() => true).catch(() => false);
+    toast((ok ? '초대 링크를 클립보드에 복사했습니다 (지금 한 번만 표시 — 비밀번호처럼 다루세요):\n' : '초대 링크 (지금 한 번만 표시 — 비밀번호처럼 다루세요):\n') + info.link + `\n${readOnly ? '읽기전용' : '읽기/쓰기'} · ${info.one_time ? '1회용' : '다회용'} · 만료 ${info.expires_at ? new Date(info.expires_at*1000).toLocaleString('ko-KR', {hour12:false}) : '없음'}`, false);
+    poll();
+  } catch (e) { toast('초대 링크 생성 실패: ' + e.message, true); }
+}
+
+async function joinFolder(ev) {
+  ev.preventDefault();
+  const link = document.getElementById('joinLink').value.trim();
+  const path = document.getElementById('joinPath').value.trim();
+  if (!link || !path) return;
+  try {
+    const f = await api('POST', '/invites/accept', { link, path });
+    document.getElementById('joinLink').value = '';
+    document.getElementById('joinPath').value = '';
+    toast(`폴더에 합류했습니다: ${f.name}${f.read_only ? ' (읽기전용)' : ''}`);
+    poll();
+  } catch (e) { toast('합류 실패: ' + e.message, true); }
+}
+
+async function addPeer(ev) {
+  ev.preventDefault();
+  const address = document.getElementById('peerAddr').value.trim();
+  if (!address) return;
+  try { await api('POST', '/peers', { address }); document.getElementById('peerAddr').value = ''; toast('피어 주소 추가됨: ' + address); poll(); }
+  catch (e) { toast('피어 추가 실패: ' + e.message, true); }
+}
+
+async function removePeer(id) {
+  if (!confirm('이 피어를 제거할까요? (공유 승인도 함께 해제됩니다)')) return;
+  try { await api('DELETE', '/peers/' + id); toast('피어 제거됨'); poll(); }
+  catch (e) { toast('제거 실패: ' + e.message, true); }
+}
+
+async function decide(folderId, reqId, approve) {
+  try {
+    await api('POST', `/folders/${folderId}/requests/${reqId}/${approve ? 'approve' : 'reject'}`);
+    toast(approve ? '쓰기를 승인했습니다 — 피어가 읽기/쓰기로 전환됩니다' : '쓰기 요청을 거부했습니다');
+    poll();
+  } catch (e) { toast('결정 실패: ' + e.message, true); }
+}
+
+async function restoreTrash(id) {
+  try { await api('POST', '/trash/' + id + '/restore'); toast('휴지통에서 복원했습니다'); poll(); }
+  catch (e) { toast('복원 실패: ' + e.message, true); }
+}
+
+async function showHistory(folderId, path) {
+  historyCtx = { folderId, path };
+  document.getElementById('historyPanel').style.display = 'block';
+  document.getElementById('historyTitle').textContent = path;
+  loadHistory(historyCtx);
+  document.getElementById('historyPanel').scrollIntoView({ behavior: 'smooth' });
+}
+async function loadHistory(ctx) {
+  try {
+    const data = await api('GET', `/folders/${ctx.folderId}/history?path=${encodeURIComponent(ctx.path)}`);
+    const vs = data.versions || [];
+    document.getElementById('history').innerHTML = vs.length ? vs.map(v => `
+      <div class="card row between">
+        <div><b>v${v.version}</b> · ${fmtTime(v.created_at)} · ${v.reason} · ${fmtBytes(v.size)} · <span class="mono">${esc(v.file_hash.slice(0,12))}…</span></div>
+        <button class="ghost" onclick="restoreVersion('${ctx.folderId}','${esc(ctx.path)}',${v.id})">이 버전으로 복원</button>
+      </div>`).join('') : '<span class="muted">이력 없음</span>';
+  } catch (e) { document.getElementById('history').textContent = e.message; }
+}
+async function restoreVersion(folderId, path, versionId) {
+  try { await api('POST', `/folders/${folderId}/restore`, { path, version_id: versionId }); toast('버전을 복원했습니다 — 다른 기기로도 전파됩니다'); poll(); }
+  catch (e) { toast('복원 실패: ' + e.message, true); }
+}
+
+poll();
+setInterval(poll, 2000);
+</script>
+</body>
+</html>
