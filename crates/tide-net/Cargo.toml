@@ -1,0 +1,24 @@
+[package]
+name = "tide-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "tide net: wire protocol, TLS identity, discovery"
+
+[dependencies]
+bincode.workspace = true
+ed25519-dalek.workspace = true
+hex.workspace = true
+rand.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+x509-parser.workspace = true
+tide-core = { path = "../tide-core" }
+
+[dev-dependencies]
+tempfile.workspace = true
