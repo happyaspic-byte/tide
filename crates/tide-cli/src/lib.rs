@@ -70,6 +70,9 @@ enum Cmd {
         path: String,
         #[arg(long)]
         name: Option<String>,
+        /// 로컬 폴더에 기존 파일이 있어도 합류 (기존 파일은 충돌 사본으로 보존)
+        #[arg(long)]
+        preserve_existing: bool,
     },
     /// 피어 관리
     Peer {
@@ -158,7 +161,14 @@ enum FolderCmd {
     /// 폴더 제거 (로컬 파일은 유지)
     Rm { id: String },
     /// 다시 스캔
-    Rescan { id: String },
+    Rescan {
+        id: String,
+        /// 대량 삭제 가드로 보류된 삭제를 확인하고 전파
+        #[arg(long)]
+        allow_mass_delete: bool,
+    },
+    /// 보류 중인 대량 삭제를 확인·전파 (rescan --allow-mass-delete 와 같음)
+    ConfirmDeletes { id: String },
     /// 색인된 파일 목록
     Files {
         id: String,
@@ -412,9 +422,8 @@ async fn client_command(
                 }
                 for f in fs {
                     lines.push(format!(
-                        "  {} [{}] {}{}  파일 {}개 · path {}",
-                        &f["id"].as_str().unwrap_or("")
-                            [..f["id"].as_str().map(|s| s.len().min(12)).unwrap_or(0)],
+                        "  {} [{}] {}{}  파일 {}개 · path {}{}",
+                        &f["id"].as_str().unwrap_or("")[..f["id"].as_str().map(|s| s.len().min(12)).unwrap_or(0)],
                         if f["role"] == "owner" {
                             "내 폴더"
                         } else {
@@ -427,7 +436,14 @@ async fn client_command(
                             ""
                         },
                         f["files"].as_u64().unwrap_or(0),
-                        f["path"].as_str().unwrap_or("")
+                        f["path"].as_str().unwrap_or(""),
+                        match f.get("pending_mass_delete").and_then(|p| p.as_object()) {
+                            Some(p) => format!(
+                                "  [⚠ 대량 삭제 보류 {}개 — 확인: tide folder rescan <id> --allow-mass-delete]",
+                                p.get("count").and_then(|c| c.as_u64()).unwrap_or(0)
+                            ),
+                            None => String::new(),
+                        }
                     ));
                 }
             }
@@ -453,13 +469,14 @@ async fn client_command(
             lines.push(format!("진행 중인 전송: {}건", trs.len()));
             for t in &trs {
                 lines.push(format!(
-                    "  {} {} {}/{} 청크 ({} / {} 바이트)",
+                    "  {} {} {}/{} 청크 ({} / {} 바이트) · 병렬 {}피어",
                     t["direction"].as_str().unwrap_or(""),
                     t["path"].as_str().unwrap_or(""),
                     t["done_chunks"],
                     t["total_chunks"],
                     t["done_bytes"],
-                    t["total_bytes"]
+                    t["total_bytes"],
+                    t["parallel_peers"].as_u64().unwrap_or(1)
                 ));
             }
             let d = &st["discovery"];
@@ -550,18 +567,45 @@ async fn client_command(
                 http::request(api, token, "DELETE", &format!("/folders/{fid}"), None)?;
                 Ok(Value::String(format!("폴더 제거됨: {fid}")))
             }
-            FolderCmd::Rescan { id } => {
+            FolderCmd::Rescan {
+                id,
+                allow_mass_delete,
+            } => {
                 let fid = resolve_folder(api, token, &id)?;
                 let r = http::request(
                     api,
                     token,
                     "POST",
                     &format!("/folders/{fid}/rescan"),
+                    Some(&json!({"allow_mass_delete": allow_mass_delete})),
+                )?;
+                let held = r["held_deletions"].as_u64().unwrap_or(0);
+                Ok(Value::String(format!(
+                    "다시 스캔: 추가 {} · 변경 {} · 삭제 {} · 그대로 {} · 건너뜀 {}{}",
+                    r["added"],
+                    r["changed"],
+                    r["removed"],
+                    r["unchanged"],
+                    r["skipped"],
+                    if held > 0 {
+                        format!("\n⚠ 대량 삭제 보류: {held}개 파일 삭제를 전파하지 않았습니다 — 정말 삭제한 것이면 --allow-mass-delete 로 다시 실행하세요")
+                    } else {
+                        String::new()
+                    }
+                )))
+            }
+            FolderCmd::ConfirmDeletes { id } => {
+                let fid = resolve_folder(api, token, &id)?;
+                let r = http::request(
+                    api,
+                    token,
+                    "POST",
+                    &format!("/folders/{fid}/confirm-deletes"),
                     Some(&json!({})),
                 )?;
                 Ok(Value::String(format!(
-                    "다시 스캔: 추가 {} · 변경 {} · 삭제 {} · 그대로 {} · 건너뜀 {}",
-                    r["added"], r["changed"], r["removed"], r["unchanged"], r["skipped"]
+                    "대량 삭제 확인됨: {}개 파일 삭제를 전파했습니다",
+                    r["removed"].as_u64().unwrap_or(0)
                 )))
             }
             FolderCmd::Files { id, tombstones } => {
@@ -663,13 +707,23 @@ async fn client_command(
                 )))
             }
         }
-        Cmd::Join { link, path, name } => {
+        Cmd::Join {
+            link,
+            path,
+            name,
+            preserve_existing,
+        } => {
             let r = http::request(
                 api,
                 token,
                 "POST",
                 "/invites/accept",
-                Some(&json!({"link": link, "path": path, "name": name})),
+                Some(&json!({
+                    "link": link,
+                    "path": path,
+                    "name": name,
+                    "preserve_existing": preserve_existing
+                })),
             )?;
             Ok(Value::String(format!(
                 "폴더 합류: {} ({}) id={}{}",

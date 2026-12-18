@@ -13,6 +13,27 @@ pub fn is_temp_name(rel_path: &str) -> bool {
     })
 }
 
+/// Built-in default ignore patterns: NAS system metadata (Synology `@eaDir`,
+/// `#recycle`, `#snapshot`, ...), OS/desktop cruft and Office lock files.
+///
+/// They are loaded **before** `.tideignore` into the same gitignore matcher, so a
+/// user rule in `.tideignore` (for example `!@eaDir/`) overrides them — later
+/// patterns win in gitignore order.
+pub const DEFAULT_IGNORE_PATTERNS: &[&str] = &[
+    "@eaDir",
+    "\\#recycle",
+    "\\#snapshot",
+    "@SynoResource",
+    "@tmp",
+    ".@__thumb",
+    ".DS_Store",
+    "Thumbs.db",
+    "desktop.ini",
+    "~$*",
+    ".Spotlight-V100",
+    ".fseventsd",
+];
+
 /// Resilio Sync metadata directory. tide never indexes, syncs or modifies it:
 /// adopting a Resilio folder means ignoring `.sync/` and indexing the folder
 /// contents fresh. Existing `*.Conflict` files and `.sync/Archive` are left
@@ -123,11 +144,23 @@ impl IgnoreMatcher {
     /// Load `<root>/.tideignore` plus device-local exclude patterns.
     pub fn load(root: &Path, device_excludes: &[String]) -> Self {
         let mut fb = GitignoreBuilder::new(root);
+        // Built-in defaults first; `.tideignore` lines are appended after them
+        // so user rules (including negations like `!@eaDir/`) take precedence.
+        for pat in DEFAULT_IGNORE_PATTERNS {
+            let _ = fb.add_line(None, pat);
+        }
         let p = root.join(".tideignore");
         if p.is_file() {
             let _ = fb.add(&p);
         }
-        let folder = fb.build().unwrap_or_else(|_| Gitignore::empty());
+        let folder = fb.build().unwrap_or_else(|_| {
+            // A malformed `.tideignore` must not silently drop the built-in defaults.
+            let mut fb2 = GitignoreBuilder::new(root);
+            for pat in DEFAULT_IGNORE_PATTERNS {
+                let _ = fb2.add_line(None, pat);
+            }
+            fb2.build().unwrap_or_else(|_| Gitignore::empty())
+        });
 
         let mut db = GitignoreBuilder::new(root);
         for pat in device_excludes {
@@ -322,6 +355,67 @@ mod tests {
         assert!(m.is_file_ignored("image.iso"));
         assert!(m.is_file_ignored("big/data.bin"));
         assert!(!m.is_file_ignored("doc.txt"));
+    }
+
+    #[test]
+    fn default_ignore_list_covers_nas_and_os_junk() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = IgnoreMatcher::load(dir.path(), &[]);
+        for p in [
+            "@eaDir/x.jpg",
+            "photos/@eaDir/thumb.jpg",
+            "#recycle/a.txt",
+            "#snapshot/snap",
+            "@SynoResource/a",
+            "@tmp/x",
+            "a/.@__thumb/t.jpg",
+            ".DS_Store",
+            "sub/.DS_Store",
+            "Thumbs.db",
+            "sub/Thumbs.db",
+            "desktop.ini",
+            "~$report.docx",
+            "sub/~$x.xlsx",
+            ".Spotlight-V100/Store",
+            ".fseventsd/x",
+        ] {
+            assert!(m.is_file_ignored(p), "expected ignored file: {p}");
+        }
+        for d in [
+            "@eaDir",
+            "#recycle",
+            "#snapshot",
+            "@SynoResource",
+            "@tmp",
+            ".@__thumb",
+            ".Spotlight-V100",
+            ".fseventsd",
+        ] {
+            assert!(m.is_folder_ignored(d), "expected ignored dir: {d}");
+        }
+        assert!(!m.is_file_ignored("notes.txt"));
+        assert!(!m.is_file_ignored("docs/@eaDir-notes.txt"));
+        assert!(!m.is_folder_ignored("photos"));
+    }
+
+    #[test]
+    fn tideignore_overrides_default_ignores() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(".tideignore"),
+            "!@eaDir/\n!~$keep.docx\n!Thumbs.db\n",
+        )
+        .unwrap();
+        let m = IgnoreMatcher::load(dir.path(), &[]);
+        assert!(!m.is_folder_ignored("@eaDir"));
+        assert!(!m.is_file_ignored("@eaDir/photo.jpg"));
+        assert!(!m.is_file_ignored("sub/@eaDir/photo.jpg"));
+        assert!(!m.is_file_ignored("~$keep.docx"));
+        assert!(!m.is_file_ignored("sub/Thumbs.db"));
+        // Other defaults stay ignored unless the user un-ignores them too.
+        assert!(m.is_file_ignored("#recycle/a.txt"));
+        assert!(m.is_file_ignored(".DS_Store"));
+        assert!(m.is_file_ignored("~$report.docx"));
     }
 
     #[test]

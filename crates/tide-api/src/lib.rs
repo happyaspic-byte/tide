@@ -105,6 +105,7 @@ pub fn router(node: Node, api_token: Option<String>) -> Router {
         .route("/folders/:id", get(get_folder).delete(remove_folder))
         .route("/folders/:id/files", get(list_files))
         .route("/folders/:id/rescan", post(rescan_folder))
+        .route("/folders/:id/confirm-deletes", post(confirm_mass_delete))
         .route("/folders/:id/options", put(set_options))
         .route("/folders/:id/history", get(list_history))
         .route("/folders/:id/restore", post(restore_version))
@@ -213,11 +214,31 @@ async fn list_files(
 async fn rescan_folder(
     State(s): State<AppState>,
     AxPath(id): AxPath<String>,
+    body: Option<Json<RescanReq>>,
 ) -> ApiResult<Json<Value>> {
-    let stats = s.node.rescan_folder(&id).await?;
+    let allow_mass_delete = body.map(|b| b.0.allow_mass_delete).unwrap_or(false);
+    let stats = s.node.rescan_folder_with(&id, allow_mass_delete).await?;
     Ok(Json(json!({
         "added": stats.added, "changed": stats.changed, "removed": stats.removed,
-        "unchanged": stats.unchanged, "skipped": stats.skipped
+        "unchanged": stats.unchanged, "skipped": stats.skipped,
+        "held_deletions": stats.held_deletions
+    })))
+}
+
+#[derive(Deserialize, Default)]
+struct RescanReq {
+    #[serde(default)]
+    allow_mass_delete: bool,
+}
+
+async fn confirm_mass_delete(
+    State(s): State<AppState>,
+    AxPath(id): AxPath<String>,
+) -> ApiResult<Json<Value>> {
+    let stats = s.node.confirm_mass_delete(&id).await?;
+    Ok(Json(json!({
+        "ok": true,
+        "removed": stats.removed, "held_deletions": stats.held_deletions
     })))
 }
 
@@ -330,6 +351,9 @@ struct AcceptReq {
     path: String,
     #[serde(default)]
     name: Option<String>,
+    /// A1: join a non-empty local folder by preserving its files as conflict copies.
+    #[serde(default)]
+    preserve_existing: bool,
 }
 
 async fn accept_invite(
@@ -338,10 +362,11 @@ async fn accept_invite(
 ) -> ApiResult<Json<Value>> {
     let f = s
         .node
-        .join_folder(
+        .join_folder_with_options(
             &req.link,
             std::path::Path::new(&req.path),
             req.name.as_deref(),
+            req.preserve_existing,
         )
         .await?;
     Ok(Json(json!({

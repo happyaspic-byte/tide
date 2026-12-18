@@ -77,9 +77,12 @@ pub(crate) async fn run_established<S>(
     let entry = SessionRegistryEntry {
         conn_id,
         peer_id: info.peer_id.clone(),
+        peer_name: info.peer_name.clone(),
         canonical,
         cmd_tx,
+        write_tx: write_tx.clone(),
         connected_addr: connected_addr.clone(),
+        shared_folders: info.shared_folders.clone(),
     };
     if !node.register_session(entry) {
         tracing::debug!(
@@ -142,7 +145,16 @@ pub(crate) async fn run_established<S>(
                 match read_frame(&mut read_half).await {
                     Ok(Some(msg)) => match msg {
                         Wire::Manifest { req_id, .. } | Wire::Chunk { req_id, .. } => {
-                            if let Some(tx) = pending.lock().unwrap().remove(&req_id) {
+                            let local = pending.lock().unwrap().remove(&req_id);
+                            let tx = local.or_else(|| {
+                                node.inner
+                                    .pending_requests
+                                    .lock()
+                                    .unwrap()
+                                    .remove(&req_id)
+                                    .map(|(_, tx)| tx)
+                            });
+                            if let Some(tx) = tx {
                                 let _ = tx.send(msg);
                             }
                         }
@@ -327,7 +339,11 @@ pub(crate) async fn run_established<S>(
         }
     }
 
-    node.unregister_session(&info.peer_id, conn_id);
+    if node.unregister_session(&info.peer_id, conn_id) {
+        // Fail any cross-session (swarm) requests still waiting on this peer so
+        // the download drops it and continues with the remaining peers.
+        node.fail_pending_requests_for(&info.peer_id);
+    }
     writer.abort();
     reader.abort();
     {

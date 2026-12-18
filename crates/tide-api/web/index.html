@@ -104,9 +104,10 @@
     <form class="inline" onsubmit="joinFolder(event)">
       <input type="text" id="joinLink" placeholder="tide://invite/…">
       <input type="text" id="joinPath" placeholder="저장할 로컬 폴더 경로">
+      <label class="chk"><input type="checkbox" id="joinPreserve"> 기존 파일 보존(--preserve-existing)</label>
       <button type="submit">합류</button>
     </form>
-    <p class="muted" style="margin:8px 0 0">초대 링크는 만료·1회용이 기본이며, 안에는 폴더 키와 읽기전용 여부가 서명되어 있습니다.</p>
+    <p class="muted" style="margin:8px 0 0">초대 링크는 만료·1회용이 기본이며, 안에는 폴더 키와 읽기전용 여부가 서명되어 있습니다. 로컬 폴더가 비어 있지 않으면 거부하며, 기존 파일 보존을 선택하면 기존 파일을 충돌 사본으로 남기고 합류합니다.</p>
   </section>
 
   <section class="half">
@@ -207,8 +208,9 @@ function render() {
   const tr = s.transfers || [];
   document.getElementById('transfers').innerHTML = tr.length ? tr.map(t => {
     const pct = t.total_chunks ? Math.round(t.done_chunks*100/t.total_chunks) : 0;
+    const pp = t.parallel_peers || 1;
     return `<div class="card">
-      <div class="row between"><b>${esc(t.path)}</b><span class="badge ${t.direction==='download'?'ro':'ok'}">${t.direction==='download'?'받는 중':'보내는 중'} · ${esc(t.peer||'')}</span></div>
+      <div class="row between"><b>${esc(t.path)}</b><span class="badge ${t.direction==='download'?'ro':'ok'}">${t.direction==='download'?'받는 중':'보내는 중'} · ${esc(t.peer||'')}${t.direction==='download'?` · 병렬 ${pp}피어`:''}</span></div>
       <div class="bar"><i style="width:${pct}%"></i></div>
       <div class="muted" style="font-size:12px">청크 ${t.done_chunks}/${t.total_chunks} · ${fmtBytes(t.done_bytes)} / ${fmtBytes(t.total_bytes)} (${pct}%)</div>
     </div>`;
@@ -234,6 +236,14 @@ function render() {
       </div>
       <div class="path">${esc(f.path)}</div>
       <div class="muted" style="font-size:12px;margin-top:4px">파일 ${f.files} · 삭제 기록 ${f.tombstones} · 청크 ${f.chunk_size} B · 폴더 ID <span class="mono">${esc(f.id)}</span></div>
+      ${f.pending_mass_delete ? `<div class="card" style="margin-top:8px;border-color:#5d4a1d">
+        <div class="row between">
+          <div><span class="badge warn">대량 삭제 보류 ${f.pending_mass_delete.count}개</span>
+          <span class="muted" style="font-size:12px"> ${esc(f.pending_mass_delete.reason || '')}</span></div>
+          <button class="danger" onclick="confirmDeletes('${f.id}')">삭제 확인·전파</button>
+        </div>
+        ${(f.pending_mass_delete.sample_paths||[]).length ? `<div class="path">${f.pending_mass_delete.sample_paths.map(p=>esc(p)).join(', ')}${f.pending_mass_delete.count > f.pending_mass_delete.sample_paths.length ? ' …' : ''}</div>` : ''}
+      </div>` : ''}
       ${f.peers.length ? `<div class="muted" style="font-size:12px;margin-top:4px">공유 피어: ${f.peers.map(p=>esc(p.device_name)+(p.read_only?' 🔒':'')).join(', ')}</div>` : ''}
     </div>`).join('') : '<span class="muted">폴더 없음</span>';
 
@@ -318,9 +328,23 @@ async function removeFolder(id, name) {
   catch (e) { toast('제거 실패: ' + e.message, true); }
 }
 
-async function rescan(id) {
-  try { const r = await api('POST', '/folders/' + id + '/rescan'); toast(`다시 스캔: 추가 ${r.added} · 변경 ${r.changed} · 삭제 ${r.removed}`); poll(); }
+async function rescan(id, allowMassDelete) {
+  try {
+    const body = allowMassDelete ? { allow_mass_delete: true } : {};
+    const r = await api('POST', '/folders/' + id + '/rescan', body);
+    toast(`다시 스캔: 추가 ${r.added} · 변경 ${r.changed} · 삭제 ${r.removed}` + (r.held_deletions ? ` · ⚠ 대량 삭제 보류 ${r.held_deletions}개 (확인 필요)` : ''));
+    poll();
+  }
   catch (e) { toast('스캔 실패: ' + e.message, true); }
+}
+
+async function confirmDeletes(id) {
+  if (!confirm('보류된 대량 삭제를 확인하고 다른 기기로 전파할까요? 피어에서는 삭제가 휴지통으로 이동합니다.')) return;
+  try {
+    const r = await api('POST', '/folders/' + id + '/confirm-deletes', {});
+    toast(`대량 삭제 확인됨: ${r.removed}개 파일 삭제를 전파했습니다`);
+    poll();
+  } catch (e) { toast('삭제 확인 실패: ' + e.message, true); }
 }
 
 async function invite(id, readOnly) {
@@ -336,11 +360,13 @@ async function joinFolder(ev) {
   ev.preventDefault();
   const link = document.getElementById('joinLink').value.trim();
   const path = document.getElementById('joinPath').value.trim();
+  const preserve = document.getElementById('joinPreserve').checked;
   if (!link || !path) return;
   try {
-    const f = await api('POST', '/invites/accept', { link, path });
+    const f = await api('POST', '/invites/accept', { link, path, preserve_existing: preserve });
     document.getElementById('joinLink').value = '';
     document.getElementById('joinPath').value = '';
+    document.getElementById('joinPreserve').checked = false;
     toast(`폴더에 합류했습니다: ${f.name}${f.read_only ? ' (읽기전용)' : ''}`);
     poll();
   } catch (e) { toast('합류 실패: ' + e.message, true); }

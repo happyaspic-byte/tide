@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 
 use tide_core::chunker;
 use tide_core::config::NodeConfig;
+use tide_core::store::ChunkStore;
+use tide_net::protocol::Wire;
 use tide_node::{Node, NodeHandle};
 
 fn test_config(data_dir: &Path, name: &str) -> NodeConfig {
@@ -722,6 +724,658 @@ async fn resilio_folder_adoption_and_invite_masking() {
     assert!(!invites_json.contains(&token));
     assert!(!invites_json.contains(&key_b64));
     assert!(!invites_json.contains("token_hash"));
+
+    a.stop().await;
+    b.stop().await;
+}
+
+fn test_config_ex(data_dir: &Path, name: &str, watch: bool, tick_ms: u64) -> NodeConfig {
+    let mut c = test_config(data_dir, name);
+    c.watch = watch;
+    c.sync_tick_ms = tick_ms;
+    c
+}
+
+async fn start_node_ex(data_dir: &Path, name: &str, watch: bool, tick_ms: u64) -> NodeHandle {
+    init_logs();
+    Node::start(test_config_ex(data_dir, name, watch, tick_ms))
+        .await
+        .expect("start node")
+}
+
+fn list_names_recursive(root: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if let Ok(rel) = p.strip_prefix(root) {
+                out.push(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+fn chunk_file(data_dir: &Path, folder_id: &str, hash: &str) -> PathBuf {
+    data_dir
+        .join("folders")
+        .join(folder_id)
+        .join("chunks")
+        .join(&hash[..2])
+        .join(hash)
+}
+
+// ---------- A1: initial-join protection ----------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn join_refuses_non_empty_folder_and_preserves_when_opted_in() {
+    let tmp = tempfile::tempdir().unwrap();
+    let owner_dir = tmp.path().join("owner-files");
+    let join_dir = tmp.path().join("join-files");
+    let a = start_node(&tmp.path().join("node-a"), "node-a").await;
+    let b = start_node(&tmp.path().join("node-b"), "node-b").await;
+
+    // Owner folder with its own content.
+    let fa = a.node.add_folder(&owner_dir, Some("Shared")).await.unwrap();
+    std::fs::write(owner_dir.join("doc.txt"), b"from owner").unwrap();
+    a.node.rescan_folder(&fa.id).await.unwrap();
+
+    // The joining device already has files in the target folder.
+    std::fs::create_dir_all(join_dir.join("sub")).unwrap();
+    std::fs::write(join_dir.join("doc.txt"), b"local precious").unwrap();
+    std::fs::write(join_dir.join("note.txt"), b"local note").unwrap();
+    std::fs::write(join_dir.join("sub").join("deep.txt"), b"local deep").unwrap();
+
+    let inv = a
+        .node
+        .create_invite(&fa.id, false, Some(600), false)
+        .unwrap();
+
+    // Default: a non-empty local folder is refused and nothing is added/changed.
+    let err = b
+        .node
+        .join_folder(&inv.link, &join_dir, None)
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err}").contains("비어 있지 않"),
+        "expected non-empty refusal, got: {err}"
+    );
+    assert!(
+        b.node.list_folders().unwrap().is_empty(),
+        "folder must not be added when the join is refused"
+    );
+    assert_eq!(read(&join_dir.join("doc.txt")), b"local precious");
+    assert_eq!(read(&join_dir.join("note.txt")), b"local note");
+    assert_eq!(read(&join_dir.join("sub").join("deep.txt")), b"local deep");
+    let evs = b.node.list_events(0, 200).unwrap();
+    assert!(
+        evs.iter().any(|e| e.kind == "join_refused"),
+        "refusal must be recorded as an event"
+    );
+
+    // A preserve-existing join that the inviter refuses (revoked link) rolls the
+    // renames back so the existing local files keep their original names.
+    let inv_rev = a
+        .node
+        .create_invite(&fa.id, false, Some(600), false)
+        .unwrap();
+    a.node.revoke_invite(&inv_rev.invite_id).unwrap();
+    let err = b
+        .node
+        .join_folder_with_options(&inv_rev.link, &join_dir, None, true)
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err}").contains("revoked") || matches!(err, tide_core::TideError::InviteRevoked),
+        "expected revoked invite error, got: {err}"
+    );
+    assert!(
+        b.node.list_folders().unwrap().is_empty(),
+        "refused join must not add the folder"
+    );
+    assert_eq!(read(&join_dir.join("doc.txt")), b"local precious");
+    assert_eq!(read(&join_dir.join("note.txt")), b"local note");
+    assert!(!join_dir.join("doc (충돌 - node-b).txt").exists());
+    assert!(b
+        .node
+        .list_events(0, 200)
+        .unwrap()
+        .iter()
+        .any(|e| e.kind == "join_preserve_rolled_back"));
+
+    // Opt-in: existing local files are preserved as conflict copies, join proceeds.
+    let fb = b
+        .node
+        .join_folder_with_options(&inv.link, &join_dir, None, true)
+        .await
+        .unwrap();
+    assert_eq!(fb.id, fa.id);
+
+    // Owner's file arrives at the original path (not overwritten by local copy).
+    assert!(
+        wait_until(10000, || read(&join_dir.join("doc.txt")) == b"from owner").await,
+        "owner's doc.txt should arrive: {:?}",
+        list_names_recursive(&join_dir)
+    );
+    assert_eq!(read(&owner_dir.join("doc.txt")), b"from owner");
+
+    let local_names = list_names_recursive(&join_dir);
+    for expected in [
+        "doc (충돌 - node-b).txt",
+        "note (충돌 - node-b).txt",
+        "sub/deep (충돌 - node-b).txt",
+    ] {
+        assert!(
+            local_names.iter().any(|n| n == expected),
+            "preserved copy missing on joining device: {expected} in {local_names:?}"
+        );
+    }
+    assert_eq!(
+        read(&join_dir.join("doc (충돌 - node-b).txt")),
+        b"local precious"
+    );
+    assert_eq!(
+        read(&join_dir.join("note (충돌 - node-b).txt")),
+        b"local note"
+    );
+    assert_eq!(
+        read(&join_dir.join("sub").join("deep (충돌 - node-b).txt")),
+        b"local deep"
+    );
+
+    // Both sets are preserved on the owner side too (conflict copies sync up).
+    assert!(
+        wait_until(10000, || {
+            let n = list_names_recursive(&owner_dir);
+            n.iter().any(|p| p == "note (충돌 - node-b).txt")
+                && n.iter().any(|p| p == "sub/deep (충돌 - node-b).txt")
+        })
+        .await,
+        "preserved copies should sync to the owner: {:?}",
+        list_names_recursive(&owner_dir)
+    );
+    assert_eq!(
+        read(&owner_dir.join("doc (충돌 - node-b).txt")),
+        b"local precious"
+    );
+    let evs = b.node.list_events(0, 200).unwrap();
+    assert!(evs.iter().any(|e| e.kind == "join_preserved_existing"));
+
+    a.stop().await;
+    b.stop().await;
+}
+
+// ---------- A2: mass-delete guard ----------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mass_delete_guard_holds_until_confirmed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a_dir = tmp.path().join("a-files");
+    let b_dir = tmp.path().join("b-files");
+    // watch=false so only explicit rescans run and the test is deterministic.
+    let a = start_node_ex(&tmp.path().join("node-a"), "node-a", false, 40).await;
+    let b = start_node_ex(&tmp.path().join("node-b"), "node-b", false, 40).await;
+
+    let fa = a.node.add_folder(&a_dir, Some("Bulk")).await.unwrap();
+    for i in 0..35u32 {
+        std::fs::write(a_dir.join(format!("f{i:02}.txt")), format!("content-{i}")).unwrap();
+    }
+    let st = a.node.rescan_folder(&fa.id).await.unwrap();
+    assert_eq!(st.added, 35);
+
+    let inv = a
+        .node
+        .create_invite(&fa.id, false, Some(600), false)
+        .unwrap();
+    let fb = b.node.join_folder(&inv.link, &b_dir, None).await.unwrap();
+    assert!(
+        wait_until(15000, || list_names(&b_dir).len() == 35).await,
+        "initial sync should deliver 35 files, got {}",
+        list_names(&b_dir).len()
+    );
+
+    // (1) Ratio rule only: 10 of 35 deleted = 28.6% > 25%, count 10 <= 20.
+    for i in 0..10u32 {
+        std::fs::remove_file(a_dir.join(format!("f{i:02}.txt"))).unwrap();
+    }
+    let st = a.node.rescan_folder(&fa.id).await.unwrap();
+    assert_eq!(st.removed, 0, "deletions must be held, not propagated");
+    assert_eq!(st.held_deletions, 10);
+    assert_eq!(
+        a.node.list_files(&fa.id).unwrap().len(),
+        35,
+        "held deletions stay active in the index"
+    );
+    let status = a.node.status();
+    let pf = status.folders.iter().find(|f| f.id == fa.id).unwrap();
+    let hold = pf
+        .pending_mass_delete
+        .as_ref()
+        .expect("pending mass delete should be exposed by the status API");
+    assert_eq!(hold.count, 10);
+    assert_eq!(hold.indexed_files, 35);
+    assert!(hold.reason.contains("비율 상한"), "reason: {}", hold.reason);
+    assert_eq!(hold.sample_paths.len(), 10);
+    let evs = a.node.list_events(0, 500).unwrap();
+    assert!(
+        evs.iter().any(|e| e.kind == "mass_delete_held"),
+        "hold must be recorded as an event"
+    );
+    // Peers do not see the held deletions.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(list_names(&b_dir).len(), 35);
+
+    // Confirm via allow_mass_delete → deletions propagate to B (trash on B).
+    let st = a.node.rescan_folder_with(&fa.id, true).await.unwrap();
+    assert_eq!(st.removed, 10);
+    assert_eq!(st.held_deletions, 0);
+    assert!(a.node.list_files(&fa.id).unwrap().len() == 25);
+    let status = a.node.status();
+    let pf = status.folders.iter().find(|f| f.id == fa.id).unwrap();
+    assert!(pf.pending_mass_delete.is_none(), "hold must be cleared");
+    assert!(a
+        .node
+        .list_events(0, 500)
+        .unwrap()
+        .iter()
+        .any(|e| e.kind == "mass_delete_confirmed"));
+    assert!(
+        wait_until(10000, || list_names(&b_dir).len() == 25).await,
+        "confirmed deletions should reach B, got {}",
+        list_names(&b_dir).len()
+    );
+    assert!(
+        b.node
+            .list_trash()
+            .unwrap()
+            .iter()
+            .filter(|t| t.folder_id == fb.id)
+            .count()
+            >= 10
+    );
+
+    // (2) Absolute-count rule: delete 21 of the remaining 25 (> 20).
+    for i in 10..31u32 {
+        std::fs::remove_file(a_dir.join(format!("f{i:02}.txt"))).unwrap();
+    }
+    let st = a.node.rescan_folder(&fa.id).await.unwrap();
+    assert_eq!(st.removed, 0);
+    assert_eq!(st.held_deletions, 21);
+    let hold = a
+        .node
+        .status()
+        .folders
+        .into_iter()
+        .find(|f| f.id == fa.id)
+        .unwrap()
+        .pending_mass_delete
+        .unwrap();
+    assert!(hold.reason.contains("절대 상한"), "reason: {}", hold.reason);
+    // Confirm through the dedicated node API (same as CLI confirm-deletes / API).
+    let st = a.node.confirm_mass_delete(&fa.id).await.unwrap();
+    assert_eq!(st.removed, 21);
+    assert!(wait_until(10000, || list_names(&b_dir).len() == 4).await);
+
+    // (3) Renames are hash-based moves, not mass deletions: 4 files renamed at once
+    // (100% of the index) propagate normally without confirmation.
+    let remaining = list_names(&a_dir);
+    assert_eq!(remaining.len(), 4);
+    for old in &remaining {
+        std::fs::rename(a_dir.join(old), a_dir.join(format!("renamed-{old}"))).unwrap();
+    }
+    let st = a.node.rescan_folder(&fa.id).await.unwrap();
+    assert_eq!(st.held_deletions, 0, "renames must not trip the guard");
+    assert_eq!(st.removed, 4);
+    assert_eq!(st.added, 4);
+    assert!(a
+        .node
+        .status()
+        .folders
+        .into_iter()
+        .find(|f| f.id == fa.id)
+        .unwrap()
+        .pending_mass_delete
+        .is_none());
+    assert!(
+        wait_until(10000, || {
+            let n = list_names(&b_dir);
+            n.len() == 4 && n.iter().all(|x| x.starts_with("renamed-"))
+        })
+        .await,
+        "renames should propagate: {:?}",
+        list_names(&b_dir)
+    );
+
+    // (4) If files come back, the held state clears itself (e.g. mount restored).
+    let current = list_names(&a_dir);
+    for name in current.iter().take(3) {
+        std::fs::remove_file(a_dir.join(name)).unwrap();
+    }
+    let st = a.node.rescan_folder(&fa.id).await.unwrap();
+    assert_eq!(st.held_deletions, 3, "3 of 4 is 75% > 25% and >= 2 files");
+    for name in current.iter().take(3) {
+        std::fs::write(a_dir.join(name), b"restored content").unwrap();
+    }
+    // restore original contents isn't needed for the guard; any disk presence clears it
+    let st = a.node.rescan_folder(&fa.id).await.unwrap();
+    assert_eq!(st.held_deletions, 0);
+    assert!(a
+        .node
+        .status()
+        .folders
+        .into_iter()
+        .find(|f| f.id == fa.id)
+        .unwrap()
+        .pending_mass_delete
+        .is_none());
+    assert!(a
+        .node
+        .list_events(0, 500)
+        .unwrap()
+        .iter()
+        .any(|e| e.kind == "mass_delete_cleared"));
+
+    a.stop().await;
+    b.stop().await;
+}
+
+// ---------- A3: default ignores (NAS metadata) ----------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn default_ignores_keep_nas_metadata_out_of_sync() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a_dir = tmp.path().join("a-files");
+    let b_dir = tmp.path().join("b-files");
+    let a = start_node(&tmp.path().join("node-a"), "node-a").await;
+    let b = start_node(&tmp.path().join("node-b"), "node-b").await;
+
+    let fa = a.node.add_folder(&a_dir, Some("NAS")).await.unwrap();
+    std::fs::create_dir_all(a_dir.join("@eaDir").join("2026")).unwrap();
+    std::fs::create_dir_all(a_dir.join("#recycle")).unwrap();
+    std::fs::create_dir_all(a_dir.join("#snapshot")).unwrap();
+    std::fs::create_dir_all(a_dir.join(".@__thumb")).unwrap();
+    std::fs::write(
+        a_dir.join("@eaDir").join("2026").join("thumb.jpg"),
+        b"thumb",
+    )
+    .unwrap();
+    std::fs::write(a_dir.join("#recycle").join("old.txt"), b"recycled").unwrap();
+    std::fs::write(a_dir.join("#snapshot").join("snap"), b"snap").unwrap();
+    std::fs::write(a_dir.join(".@__thumb").join("t.jpg"), b"t").unwrap();
+    std::fs::write(a_dir.join(".DS_Store"), b"ds").unwrap();
+    std::fs::write(a_dir.join("Thumbs.db"), b"thumbs").unwrap();
+    std::fs::write(a_dir.join("desktop.ini"), b"ini").unwrap();
+    std::fs::write(a_dir.join("~$report.docx"), b"office temp").unwrap();
+    std::fs::write(a_dir.join("keep.txt"), b"real data").unwrap();
+
+    let st = a.node.rescan_folder(&fa.id).await.unwrap();
+    assert_eq!(st.added, 1, "only keep.txt should be indexed");
+    let indexed: Vec<String> = a
+        .node
+        .list_files(&fa.id)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.path)
+        .collect();
+    assert_eq!(indexed, vec!["keep.txt".to_string()]);
+
+    let inv = a
+        .node
+        .create_invite(&fa.id, false, Some(600), false)
+        .unwrap();
+    b.node.join_folder(&inv.link, &b_dir, None).await.unwrap();
+    assert!(wait_until(8000, || read(&b_dir.join("keep.txt")) == b"real data").await);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let got = list_names_recursive(&b_dir);
+    assert_eq!(
+        got,
+        vec!["keep.txt".to_string()],
+        "NAS metadata must not sync to the peer"
+    );
+
+    a.stop().await;
+    b.stop().await;
+}
+
+// ---------- P1: parallel chunk reception ----------
+
+/// Topology for swarm tests: `owner` has the folder and two members `peer-a`
+/// and `peer-b` each joined through their own invite from the owner. The owner
+/// therefore has two connected peer sessions sharing the folder, and both
+/// members hold chunk stores. Members tick slowly (60s) and watch is off; the
+/// test triggers their Entries exchange explicitly with `ChangeNotify` from
+/// the owner (`broadcast_wire`), so timing is deterministic.
+async fn start_swarm_trio(
+    tmp: &Path,
+) -> (
+    NodeHandle,
+    NodeHandle,
+    NodeHandle,
+    PathBuf,
+    PathBuf,
+    PathBuf,
+) {
+    let owner_dir = tmp.join("owner-files");
+    let a_dir = tmp.join("a-files");
+    let b_dir = tmp.join("b-files");
+    let owner = start_node_ex(&tmp.join("node-owner"), "owner", false, 40).await;
+    let a = start_node_ex(&tmp.join("node-a"), "peer-a", false, 60_000).await;
+    let b = start_node_ex(&tmp.join("node-b"), "peer-b", false, 60_000).await;
+    let fo = owner
+        .node
+        .add_folder(&owner_dir, Some("Swarm"))
+        .await
+        .unwrap();
+    let inv_a = owner
+        .node
+        .create_invite(&fo.id, false, Some(600), false)
+        .unwrap();
+    a.node.join_folder(&inv_a.link, &a_dir, None).await.unwrap();
+    let inv_b = owner
+        .node
+        .create_invite(&fo.id, false, Some(600), false)
+        .unwrap();
+    b.node.join_folder(&inv_b.link, &b_dir, None).await.unwrap();
+    assert!(
+        wait_until(8000, || owner
+            .node
+            .status()
+            .peers
+            .iter()
+            .filter(|p| p.connected)
+            .count()
+            == 2)
+        .await,
+        "owner should have both peer sessions connected: {:?}",
+        owner.node.status().peers
+    );
+    // Let the initial Entries exchange settle before the test triggers changes.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    (owner, a, b, owner_dir, a_dir, b_dir)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parallel_recv_splits_chunks_across_two_peers_with_resume() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (owner, a, b, owner_dir, a_dir, b_dir) = start_swarm_trio(tmp.path()).await;
+    let fo = owner.node.list_folders().unwrap()[0].clone();
+    let fa = a.node.list_folders().unwrap()[0].clone();
+    let fb = b.node.list_folders().unwrap()[0].clone();
+    assert_eq!(fa.id, fo.id);
+    assert_eq!(fb.id, fo.id);
+
+    // 200,000 bytes / 16 KiB chunks = 13 chunks. Both peers hold identical
+    // content (different file names), so either peer can serve any chunk.
+    let data: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+    let manifest = chunker::manifest_from_bytes(&data, 16 * 1024);
+    let total = manifest.chunks.len();
+    assert!(total >= 12);
+
+    // Simulate an interrupted earlier download: half of the chunks are already
+    // in the owner's chunk store and must not be requested again (resume).
+    let preseeded = total / 2;
+    let owner_chunks = ChunkStore::new(
+        tmp.path()
+            .join("node-owner")
+            .join("folders")
+            .join(&fo.id)
+            .join("chunks"),
+    );
+    for (h, plain) in manifest
+        .chunks
+        .iter()
+        .take(preseeded)
+        .zip(data.chunks(16 * 1024))
+    {
+        owner_chunks
+            .put_plaintext(h, plain, &fo.folder_key)
+            .unwrap();
+    }
+
+    std::fs::write(a_dir.join("alpha.bin"), &data).unwrap();
+    std::fs::write(b_dir.join("beta.bin"), &data).unwrap();
+    a.node.rescan_folder(&fa.id).await.unwrap();
+    b.node.rescan_folder(&fb.id).await.unwrap();
+    // Trigger the members' Entries exchange now that both stores are ready.
+    owner
+        .node
+        .broadcast_wire(Wire::ChangeNotify { folder_id: None });
+
+    // The owner applies one file first and pulls its missing chunks from both
+    // peers in parallel.
+    assert!(
+        wait_until(15000, || read(&owner_dir.join("alpha.bin")) == data
+            && read(&owner_dir.join("beta.bin")) == data)
+        .await,
+        "both files should arrive intact"
+    );
+    let served_a = a.node.status().stats.chunks_served;
+    let served_b = b.node.status().stats.chunks_served;
+    let missing = (total - preseeded) as u64;
+    assert!(
+        served_a > 0 && served_b > 0,
+        "chunks should be split across both peers: a={served_a}, b={served_b}, missing={missing}"
+    );
+    assert_eq!(
+        served_a + served_b,
+        missing,
+        "only the missing chunks should be requested (resume): a={served_a}, b={served_b}, missing={missing}"
+    );
+    assert!(wait_until(3000, || owner.node.status().transfers.is_empty()).await);
+
+    owner.stop().await;
+    a.stop().await;
+    b.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parallel_recv_rejects_corrupt_chunk_and_retries_other_peer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (owner, a, b, owner_dir, a_dir, b_dir) = start_swarm_trio(tmp.path()).await;
+    let fa = a.node.list_folders().unwrap()[0].clone();
+    let fb = b.node.list_folders().unwrap()[0].clone();
+
+    let data: Vec<u8> = (0..130_000u32).map(|i| (i % 249) as u8).collect();
+    let manifest = chunker::manifest_from_bytes(&data, 16 * 1024);
+    let total = manifest.chunks.len();
+    assert!(total >= 8);
+
+    // Peer A's file is the one the owner must download. Peer B has the same
+    // content's chunks in its store (from a file it created and then removed),
+    // so B can serve every chunk while its index entry is only a tombstone.
+    std::fs::write(b_dir.join("scratch.bin"), &data).unwrap();
+    b.node.rescan_folder(&fb.id).await.unwrap();
+    std::fs::remove_file(b_dir.join("scratch.bin")).unwrap();
+    b.node.rescan_folder(&fb.id).await.unwrap();
+    // Deleting 1 file is not a mass delete (guard not tripped).
+    assert!(b
+        .node
+        .status()
+        .folders
+        .iter()
+        .all(|f| f.pending_mass_delete.is_none()));
+
+    // Pre-place corrupt chunk blobs (invalid AEAD tag) in peer A's store.
+    // Scanning skips writing a chunk that already exists, so A keeps serving
+    // corrupt bytes: the owner must reject them, drop peer A, and finish the
+    // download from peer B.
+    for (h, plain) in manifest.chunks.iter().zip(data.chunks(16 * 1024)) {
+        let mut blob = fa.folder_key.encrypt_chunk(plain, h).unwrap();
+        let last = blob.len() - 1;
+        blob[last] ^= 0xff;
+        let p = chunk_file(&tmp.path().join("node-a"), &fa.id, h);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, blob).unwrap();
+    }
+    std::fs::write(a_dir.join("alpha.bin"), &data).unwrap();
+    a.node.rescan_folder(&fa.id).await.unwrap();
+    // Trigger the members' Entries exchange now that both stores are ready.
+    owner
+        .node
+        .broadcast_wire(Wire::ChangeNotify { folder_id: None });
+
+    assert!(
+        wait_until(15000, || read(&owner_dir.join("alpha.bin")) == data).await,
+        "owner should recover the file via the other peer"
+    );
+    let served_a = a.node.status().stats.chunks_served;
+    let served_b = b.node.status().stats.chunks_served;
+    assert!(
+        served_a > 0,
+        "corrupt peer should have been asked at least once"
+    );
+    assert_eq!(
+        served_b, total as u64,
+        "all chunks should be retried on the healthy peer: served_b={served_b}, total={total}"
+    );
+    assert_eq!(owner.node.status().stats.chunks_received, total as u64);
+    let evs = owner.node.list_events(0, 500).unwrap();
+    assert!(
+        evs.iter()
+            .any(|e| e.kind == "swarm_peer_dropped" && e.message.contains("peer-a")),
+        "dropping the corrupt peer must be recorded as an event: {evs:?}"
+    );
+    assert!(wait_until(3000, || owner.node.status().transfers.is_empty()).await);
+
+    owner.stop().await;
+    a.stop().await;
+    b.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sequential_fallback_when_swarm_disabled() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a_dir = tmp.path().join("a-files");
+    let b_dir = tmp.path().join("b-files");
+    let mut cfg_a = test_config(&tmp.path().join("node-a"), "node-a");
+    cfg_a.swarm_max_peers = 1; // 0/1 selects the legacy sequential path
+    let a = Node::start(cfg_a).await.unwrap();
+    let mut cfg_b = test_config(&tmp.path().join("node-b"), "node-b");
+    cfg_b.swarm_chunks_per_peer = 1;
+    let b = Node::start(cfg_b).await.unwrap();
+
+    let fa = a.node.add_folder(&a_dir, Some("Seq")).await.unwrap();
+    let data: Vec<u8> = (0..100_000u32).map(|i| (i % 241) as u8).collect();
+    std::fs::write(a_dir.join("big.bin"), &data).unwrap();
+    a.node.rescan_folder(&fa.id).await.unwrap();
+    let inv = a
+        .node
+        .create_invite(&fa.id, false, Some(600), false)
+        .unwrap();
+    b.node.join_folder(&inv.link, &b_dir, None).await.unwrap();
+    assert!(
+        wait_until(12000, || read(&b_dir.join("big.bin")) == data).await,
+        "sequential path should still transfer the file"
+    );
+    assert!(wait_until(3000, || a.node.status().transfers.is_empty()).await);
 
     a.stop().await;
     b.stop().await;
