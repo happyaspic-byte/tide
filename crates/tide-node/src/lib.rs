@@ -1,0 +1,15 @@
+//! tide-node — sync engine: folder index & journal, filesystem watcher, peer
+//! sessions, conflict handling, history/trash, read-only write approvals.
+
+pub mod node;
+pub(crate) mod runtime;
+pub(crate) mod scan;
+pub(crate) mod session;
+pub(crate) mod sync;
+pub(crate) mod util;
+pub(crate) mod watcher;
+
+pub use node::{
+    DiscoverySnapshot, FolderStatus, InviteInfo, Node, NodeHandle, PeerStatus, ScanStats,
+    StatsSnapshot, StatusSnapshot, TransferInfo,
+};
