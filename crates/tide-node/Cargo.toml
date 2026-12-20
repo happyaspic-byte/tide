@@ -2,11 +2,13 @@
 name = "tide-node"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "tide node: sync engine, filesystem watcher, peer sessions"
 
 [dependencies]
+futures-util.workspace = true
 hex.workspace = true
 notify.workspace = true
 rand.workspace = true

@@ -35,11 +35,24 @@ fn split_file_name(rel_path: &str) -> (String, String, String) {
     }
 }
 
+// Keep the component within the common 255-byte filesystem limit. Reserve
+// room for the suffix and normal extension before shortening a Unicode stem.
+fn fit_name(dir: &str, stem: &str, ext: &str, safe: &str) -> String {
+    let suffix = format!(" (충돌 - {safe})");
+    let available = 255 - suffix.len();
+    let ext = if ext.len() + 4 <= available { ext } else { "" };
+    let mut len = stem.len().min(available - ext.len());
+    while !stem.is_char_boundary(len) {
+        len -= 1;
+    }
+    format!("{dir}{}{suffix}{ext}", &stem[..len])
+}
+
 /// `dir/파일명.ext` + `기기명` -> `dir/파일명 (충돌 - 기기명).ext`
 pub fn conflict_path(rel_path: &str, device_name: &str) -> String {
     let (dir, stem, ext) = split_file_name(rel_path);
     let safe = sanitize_device_name(device_name);
-    format!("{dir}{stem} (충돌 - {safe}){ext}")
+    fit_name(&dir, &stem, &ext, &safe)
 }
 
 /// Same as [`conflict_path`] but adds a counter when the name is taken.
@@ -55,12 +68,12 @@ pub fn conflict_path_unique(
     let (dir, stem, ext) = split_file_name(rel_path);
     let safe = sanitize_device_name(device_name);
     for n in 2..10_000u32 {
-        let cand = format!("{dir}{stem} (충돌 - {safe} {n}){ext}");
+        let cand = fit_name(&dir, &stem, &ext, &format!("{safe} {n}"));
         if !exists(&cand) {
             return cand;
         }
     }
-    format!("{dir}{stem} (충돌 - {safe} {}){ext}", rand_suffix())
+    fit_name(&dir, &stem, &ext, &format!("{safe} {}", rand_suffix()))
 }
 
 fn rand_suffix() -> String {
@@ -91,6 +104,19 @@ mod tests {
         assert_eq!(sanitize_device_name("a/b\\c:d"), "a_b_c_d");
         assert_eq!(sanitize_device_name(""), "기기");
         assert_eq!(sanitize_device_name("  ..  "), "기기");
+    }
+
+    #[test]
+    fn long_unicode_names_fit_the_filesystem_even_after_a_collision() {
+        let path = format!("docs/{}.txt", "가".repeat(83));
+        let first = conflict_path(&path, "저장소");
+        let second = conflict_path_unique(&path, "저장소", |s| s == first);
+        for name in [&first, &second] {
+            assert!(name.starts_with("docs/가"));
+            assert!(name.rsplit('/').next().unwrap().len() <= 255);
+            assert!(name.ends_with(".txt"));
+        }
+        assert!(second.contains("충돌 - 저장소 2"));
     }
 
     #[test]

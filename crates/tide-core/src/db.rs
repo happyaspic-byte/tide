@@ -50,6 +50,35 @@ CREATE TABLE IF NOT EXISTS files (
   PRIMARY KEY (folder_id, path)
 );
 
+-- One monotonic revision per current path, including tombstones. Keep local
+-- filesystem stamps out of Entry so v1 peers never see host-specific data.
+CREATE TABLE IF NOT EXISTS file_state (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  folder_id TEXT NOT NULL,
+  path TEXT NOT NULL,
+  stamp TEXT,
+  UNIQUE(folder_id, path)
+);
+CREATE INDEX IF NOT EXISTS state_page ON file_state(folder_id,seq);
+CREATE INDEX IF NOT EXISTS file_counts ON files(folder_id,deleted);
+CREATE TRIGGER IF NOT EXISTS file_insert AFTER INSERT ON files BEGIN
+  INSERT INTO file_state(folder_id,path) VALUES(NEW.folder_id,NEW.path);
+END;
+CREATE TRIGGER IF NOT EXISTS file_change AFTER UPDATE ON files
+WHEN OLD.file_hash != NEW.file_hash OR OLD.deleted != NEW.deleted
+  OR OLD.version != NEW.version OR OLD.device_id != NEW.device_id
+BEGIN
+  DELETE FROM file_state WHERE folder_id=NEW.folder_id AND path=NEW.path;
+  INSERT INTO file_state(folder_id,path) VALUES(NEW.folder_id,NEW.path);
+END;
+CREATE TRIGGER IF NOT EXISTS file_remove AFTER DELETE ON files BEGIN
+  DELETE FROM file_state WHERE folder_id=OLD.folder_id AND path=OLD.path;
+END;
+-- Existing installations already have files. Never renumber a live cursor.
+INSERT INTO file_state(folder_id,path)
+  SELECT folder_id,path FROM files f
+  WHERE NOT EXISTS (SELECT 1 FROM file_state s WHERE s.folder_id=f.folder_id AND s.path=f.path);
+
 CREATE TABLE IF NOT EXISTS versions (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   folder_id TEXT NOT NULL,
@@ -399,6 +428,8 @@ impl Db {
             params![id],
         )?;
         tx.execute("DELETE FROM partials WHERE folder_id = ?1", params![id])?;
+        self.delete_meta(&format!("pending_join:{id}"))?;
+        self.delete_meta(&format!("mass_delete_hold:{id}"))?;
         tx.execute("DELETE FROM folders WHERE id = ?1", params![id])?;
         tx.commit()?;
         Ok(())
@@ -446,8 +477,8 @@ impl Db {
     pub fn get_entry(&self, folder_id: &str, path: &str) -> Result<Option<Entry>> {
         Ok(self
             .conn
-            .query_row(
-                "SELECT path, file_hash, size, mtime_ms, version, device_id, deleted, synced_hash FROM files WHERE folder_id = ?1 AND path = ?2",
+            .prepare_cached(
+                "SELECT path, file_hash, size, mtime_ms, version, device_id, deleted, synced_hash FROM files WHERE folder_id = ?1 AND path = ?2")?.query_row(
                 params![folder_id, path],
                 Self::row_to_entry,
             )
@@ -455,8 +486,7 @@ impl Db {
     }
 
     pub fn upsert_entry(&self, folder_id: &str, e: &Entry) -> Result<()> {
-        self.conn.execute(
-            "INSERT INTO files(folder_id, path, file_hash, size, mtime_ms, version, device_id, deleted, synced_hash)
+        self.conn.prepare_cached("INSERT INTO files(folder_id, path, file_hash, size, mtime_ms, version, device_id, deleted, synced_hash)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(folder_id, path) DO UPDATE SET
                file_hash = excluded.file_hash,
@@ -465,8 +495,7 @@ impl Db {
                version = excluded.version,
                device_id = excluded.device_id,
                deleted = excluded.deleted,
-               synced_hash = excluded.synced_hash",
-            params![
+               synced_hash = excluded.synced_hash")?.execute(params![
                 folder_id,
                 e.path,
                 e.file_hash,
@@ -481,24 +510,88 @@ impl Db {
         Ok(())
     }
 
-    pub fn list_entries(&self, folder_id: &str) -> Result<Vec<Entry>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT path, file_hash, size, mtime_ms, version, device_id, deleted, synced_hash FROM files WHERE folder_id = ?1 ORDER BY path",
+    /// The first page starts at zero. Moving an entry while paging advances
+    /// its sequence, so it will be revisited even if its old page was sent.
+    pub fn index_page(
+        &self,
+        folder_id: &str,
+        after: i64,
+        limit: usize,
+    ) -> Result<(i64, Vec<Entry>)> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT f.path,f.file_hash,f.size,f.mtime_ms,f.version,f.device_id,f.deleted,f.synced_hash,s.seq
+             FROM file_state s JOIN files f USING(folder_id,path)
+             WHERE s.folder_id=?1 AND s.seq>?2 ORDER BY s.seq LIMIT ?3",
         )?;
-        let rows = stmt.query_map(params![folder_id], Self::row_to_entry)?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
+        let mut rows = stmt.query(params![folder_id, after, limit])?;
+        let mut entries = Vec::new();
+        let mut cursor = after;
+        while let Some(row) = rows.next()? {
+            entries.push(Self::row_to_entry(row)?);
+            cursor = row.get(8)?;
         }
-        Ok(out)
+        Ok((cursor, entries))
+    }
+
+    pub fn set_file_stamp(&self, folder_id: &str, path: &str, stamp: &str) -> Result<()> {
+        self.conn
+            .prepare_cached("UPDATE file_state SET stamp=?3 WHERE folder_id=?1 AND path=?2")?
+            .execute(params![folder_id, path, stamp])?;
+        Ok(())
+    }
+
+    pub fn file_stamp(&self, folder_id: &str, path: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT stamp FROM file_state WHERE folder_id=?1 AND path=?2")?
+            .query_row(params![folder_id, path], |r| r.get(0))
+            .optional()?
+            .flatten())
+    }
+
+    pub fn scan_entries(&self, folder_id: &str) -> Result<Vec<(Entry, Option<String>)>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT f.path,f.file_hash,f.size,f.mtime_ms,f.version,f.device_id,f.deleted,f.synced_hash,s.stamp
+             FROM files f LEFT JOIN file_state s USING(folder_id,path) WHERE f.folder_id=?1",
+        )?;
+        let rows = stmt.query_map([folder_id], |row| {
+            Ok((Self::row_to_entry(row)?, row.get(8)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Keyset pagination on the existing (folder_id, path) primary key.
+    /// Removing the last path from a previous page does not skip the next.
+    pub fn entries_after(
+        &self,
+        folder_id: &str,
+        after: &str,
+        limit: Option<usize>,
+        deleted: Option<bool>,
+    ) -> Result<Vec<Entry>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT path,file_hash,size,mtime_ms,version,device_id,deleted,synced_hash
+             FROM files WHERE folder_id=?1 AND path>?2 AND (?3 IS NULL OR deleted=?3)
+             ORDER BY path LIMIT ?4",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                folder_id,
+                after,
+                deleted,
+                limit.map_or(-1, |n| to_i64(n as u64))
+            ],
+            Self::row_to_entry,
+        )?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn list_entries(&self, folder_id: &str) -> Result<Vec<Entry>> {
+        self.entries_after(folder_id, "", None, None)
     }
 
     pub fn list_active_entries(&self, folder_id: &str) -> Result<Vec<Entry>> {
-        Ok(self
-            .list_entries(folder_id)?
-            .into_iter()
-            .filter(|e| !e.deleted)
-            .collect())
+        self.entries_after(folder_id, "", None, Some(false))
     }
 
     pub fn count_entries(&self, folder_id: &str) -> Result<(usize, usize)> {
@@ -531,9 +624,7 @@ impl Db {
         op: &str,
         file_hash: Option<&str>,
     ) -> Result<i64> {
-        self.conn.execute(
-            "INSERT INTO journal(ts, folder_id, path, op, file_hash) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![now_ms(), folder_id, path, op, file_hash],
+        self.conn.prepare_cached("INSERT INTO journal(ts, folder_id, path, op, file_hash) VALUES (?1, ?2, ?3, ?4, ?5)")?.execute(params![now_ms(), folder_id, path, op, file_hash],
         )?;
         Ok(self.conn.last_insert_rowid())
     }
@@ -851,12 +942,17 @@ impl Db {
     }
 
     pub fn remove_peer(&self, device_id: &str) -> Result<()> {
-        self.conn
-            .execute("DELETE FROM peers WHERE device_id = ?1", params![device_id])?;
-        self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM peers WHERE device_id = ?1", params![device_id])?;
+        tx.execute(
             "DELETE FROM folder_peers WHERE device_id = ?1",
             params![device_id],
         )?;
+        tx.execute(
+            "DELETE FROM write_requests WHERE device_id = ?1 AND state = 'pending'",
+            params![device_id],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -969,6 +1065,19 @@ impl Db {
         Ok(())
     }
 
+    /// An in-progress handshake can outlive a folder or peer removal.
+    pub fn still_shares(&self, peer: &str, folders: &[String]) -> Result<bool> {
+        if folders.is_empty() {
+            return Ok(false);
+        }
+        for id in folders {
+            if self.folder_peer_access(id, peer)?.is_none() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Folders that `device_id` may access: list of (folder_id, read_only).
     pub fn folders_for_peer(&self, device_id: &str) -> Result<Vec<(String, bool)>> {
         let mut stmt = self
@@ -986,10 +1095,11 @@ impl Db {
 
     // ---- events ----
     pub fn add_event(&self, folder_id: Option<&str>, kind: &str, message: &str) -> Result<i64> {
-        self.conn.execute(
-            "INSERT INTO events(ts, folder_id, kind, message) VALUES (?1, ?2, ?3, ?4)",
-            params![now_ms(), folder_id, kind, message],
-        )?;
+        self.conn
+            .prepare_cached(
+                "INSERT INTO events(ts, folder_id, kind, message) VALUES (?1, ?2, ?3, ?4)",
+            )?
+            .execute(params![now_ms(), folder_id, kind, message])?;
         Ok(self.conn.last_insert_rowid())
     }
 
@@ -1089,21 +1199,63 @@ impl Db {
         Ok(out)
     }
 
+    /// Page outgoing requests and decisions for one connection. The cursor
+    /// is local to this session, so reconnects always replay from the start.
+    pub fn write_page(
+        &self,
+        folder: &str,
+        local: &str,
+        peer: &str,
+        after: i64,
+        limit: usize,
+    ) -> Result<(i64, Vec<WriteRequest>)> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, folder_id, device_id, device_name, path, state, created_at, decided_at, rowid
+             FROM write_requests WHERE rowid > ?1 AND folder_id = ?2
+             AND ((device_id = ?3 AND state = 'pending') OR
+                  (device_id = ?4 AND state IN ('approved', 'rejected')))
+             ORDER BY rowid LIMIT ?5",
+        )?;
+        let mut rows = stmt.query(params![after, folder, local, peer, limit as i64])?;
+        let mut end = after;
+        let mut entries = Vec::new();
+        while let Some(row) = rows.next()? {
+            entries.push(Self::row_to_wr(row)?);
+            end = row.get(8)?;
+        }
+        Ok((end, entries))
+    }
+
     pub fn set_write_request_state(&self, id: &str, state: &str) -> Result<()> {
+        // An old request can be decided after a more recent one. Move the
+        // decision past the live session's cursor without changing its id.
         self.conn.execute(
-            "UPDATE write_requests SET state = ?2, decided_at = ?3 WHERE id = ?1",
+            "UPDATE write_requests SET state = ?2, decided_at = ?3,
+             rowid = (SELECT COALESCE(MAX(rowid), 0) + 1 FROM write_requests)
+             WHERE id = ?1 AND state = 'pending'",
             params![id, state, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    /// A grant applies to the entire folder on this device.
+    pub fn approve_pending_writes(&self, folder: &str, device: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE write_requests SET state = 'approved', decided_at = ?3
+             WHERE folder_id = ?1 AND device_id = ?2 AND state = 'pending'",
+            params![folder, device, now_ms()],
         )?;
         Ok(())
     }
 
     // ---- manifests ----
     pub fn put_manifest(&self, m: &crate::chunker::Manifest) -> Result<()> {
-        self.conn.execute(
-            "INSERT INTO manifests(file_hash, json) VALUES (?1, ?2)
+        self.conn
+            .prepare_cached(
+                "INSERT INTO manifests(file_hash, json) VALUES (?1, ?2)
              ON CONFLICT(file_hash) DO UPDATE SET json = excluded.json",
-            params![m.file_hash, serde_json::to_string(m)?],
-        )?;
+            )?
+            .execute(params![m.file_hash, serde_json::to_string(m)?])?;
         Ok(())
     }
 
@@ -1124,10 +1276,8 @@ impl Db {
 
     // ---- partial downloads ----
     pub fn put_partial(&self, folder_id: &str, path: &str, manifest_json: &str) -> Result<()> {
-        self.conn.execute(
-            "INSERT INTO partials(folder_id, path, manifest_json, updated_at) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(folder_id, path) DO UPDATE SET manifest_json = excluded.manifest_json, updated_at = excluded.updated_at",
-            params![folder_id, path, manifest_json, now_ms()],
+        self.conn.prepare_cached("INSERT INTO partials(folder_id, path, manifest_json, updated_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(folder_id, path) DO UPDATE SET manifest_json = excluded.manifest_json, updated_at = excluded.updated_at")?.execute(params![folder_id, path, manifest_json, now_ms()],
         )?;
         Ok(())
     }
@@ -1156,10 +1306,9 @@ impl Db {
     }
 
     pub fn delete_partial(&self, folder_id: &str, path: &str) -> Result<()> {
-        self.conn.execute(
-            "DELETE FROM partials WHERE folder_id = ?1 AND path = ?2",
-            params![folder_id, path],
-        )?;
+        self.conn
+            .prepare_cached("DELETE FROM partials WHERE folder_id = ?1 AND path = ?2")?
+            .execute(params![folder_id, path])?;
         Ok(())
     }
 }
@@ -1228,6 +1377,46 @@ mod tests {
 
         db.remove_folder("f1").unwrap();
         assert!(db.list_folders().unwrap().is_empty());
+    }
+
+    #[test]
+    fn index_pages_include_legacy_rows_and_only_latest_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("legacy.db");
+        let legacy = Connection::open(&path).unwrap();
+        legacy
+            .execute_batch(
+                "CREATE TABLE files (
+            folder_id TEXT, path TEXT, file_hash TEXT, size INTEGER, mtime_ms INTEGER,
+            version INTEGER, device_id TEXT, deleted INTEGER, synced_hash TEXT,
+            PRIMARY KEY(folder_id, path));
+            INSERT INTO files VALUES ('f','first','h',10,100,1,'a',0,NULL);",
+            )
+            .unwrap();
+        drop(legacy);
+        let db = Db::open(&path).unwrap();
+        let (cursor, first) = db.index_page("f", 0, 1).unwrap();
+        assert_eq!(first[0].path, "first");
+        db.upsert_entry("f", &entry("new", "v1")).unwrap();
+        db.upsert_entry("other", &entry("other", "v")).unwrap();
+        db.upsert_entry("f", &entry("new", "v2")).unwrap();
+        let mut gone = entry("first", "");
+        gone.deleted = true;
+        db.upsert_entry("f", &gone).unwrap();
+        let (second, changed) = db.index_page("f", cursor, 1).unwrap();
+        assert_eq!(changed, [entry("new", "v2")]);
+        let (end, deleted) = db.index_page("f", second, 1).unwrap();
+        assert_eq!(deleted, [gone]);
+        assert!(db.index_page("f", end, 100).unwrap().1.is_empty());
+        db.delete_entry_row("f", "first").unwrap();
+        drop(db);
+        let db = Db::open(&path).unwrap();
+        assert!(db.index_page("f", end, 100).unwrap().1.is_empty());
+        db.upsert_entry("f", &entry("last", "v3")).unwrap();
+        assert_eq!(
+            db.index_page("f", end, 100).unwrap().1,
+            [entry("last", "v3")]
+        );
     }
 
     #[test]

@@ -1,12 +1,11 @@
 //! Applying remote index entries: conflict resolution, chunk download with
 //! resume, atomic file placement, deletion to trash, history recording.
 
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
 use tide_core::chunker::{self, Manifest};
-use tide_core::conflict::{conflict_path_unique, sanitize_device_name};
+use tide_core::conflict::conflict_path_unique;
 use tide_core::db::{Entry, Folder};
 use tide_core::error::{Result, TideError};
 use tide_core::now_ms;
@@ -14,15 +13,7 @@ use tide_net::protocol::{EntryWire, Wire};
 
 use crate::node::{Node, TransferInfo};
 use crate::session::SessionIo;
-use crate::util::{path_mtime_ms, random_hex, safe_target_path, set_mtime_ms};
-
-#[derive(Clone, Debug, Default)]
-pub(crate) struct ApplyStats {
-    pub changed: usize,
-    pub downloaded: usize,
-    pub deleted: usize,
-    pub conflicts: usize,
-}
+use crate::util::{file_stamp, mtime_ms, random_hex, safe_target_path, set_mtime_ms, StagedFile};
 
 #[allow(clippy::large_enum_variant)]
 enum Action {
@@ -42,7 +33,14 @@ fn decide(local: Option<&Entry>, r: &Entry) -> Action {
     match local {
         None => {
             if r.deleted {
-                Action::None
+                // Even a peer that never completed the first download must
+                // remember its deletion. Do not touch any unindexed file
+                // that an editor may have created at the same path.
+                let mut gone = r.clone();
+                gone.file_hash.clear();
+                gone.synced_hash = Some(String::new());
+                gone.size = 0;
+                Action::Converge(gone)
             } else {
                 Action::Apply {
                     remote: r.clone(),
@@ -71,25 +69,29 @@ fn decide(local: Option<&Entry>, r: &Entry) -> Action {
                 } else {
                     Action::Converge(n)
                 }
-            } else if l.locally_unchanged() {
-                // Local untouched since last sync → remote wins.
-                Action::Apply {
-                    remote: r.clone(),
-                    local_old: Some(l.clone()),
-                    conflict_local: None,
-                }
-            } else if r.synced_hash.as_deref() == Some(r.file_hash.as_str()) {
-                // Remote untouched, local changed → local wins (peer will pull).
-                Action::None
             } else {
-                // Both sides changed and diverged → conflict.
-                let r_wins = (r.version, r.device_id.as_str()) > (l.version, l.device_id.as_str());
+                // A synced marker is local to each replica. B may have already
+                // acknowledged C's update while A was offline and editing.
+                // Use the same total order on both sides, even in that case.
+                let r_wins = (r.version, &r.device_id, &r.file_hash)
+                    > (l.version, &l.device_id, &l.file_hash);
                 if r_wins {
+                    // The same version with different content is a fork. A
+                    // newer change based on our exact bytes is a direct edit
+                    // even if its acknowledgement never got back to us.
+                    let fork = l.version == r.version
+                        || (!l.locally_unchanged()
+                            && r.synced_hash.as_deref() != Some(l.file_hash.as_str()));
                     Action::Apply {
                         remote: r.clone(),
                         local_old: Some(l.clone()),
-                        conflict_local: Some(l.clone()),
+                        conflict_local: (fork && !l.deleted).then(|| l.clone()),
                     }
+                } else if l.locally_unchanged()
+                    || r.locally_unchanged()
+                    || l.synced_hash.as_deref() == Some(r.file_hash.as_str())
+                {
+                    Action::None
                 } else {
                     // Local wins; the losing peer creates the conflict copy.
                     Action::ConflictLocalWin(l.clone())
@@ -116,56 +118,151 @@ pub(crate) async fn apply_remote_entries(
     io: &SessionIo,
     peer_id: &str,
     peer_name: &str,
-    peer_read_only: bool,
     folder_id: &str,
     entries: Vec<EntryWire>,
-) -> Result<ApplyStats> {
-    let Some(folder) = node.get_folder(folder_id)? else {
-        return Ok(ApplyStats::default());
+) -> Result<Vec<EntryWire>> {
+    let cfg = node.config();
+    let limits = crate::swarm::SwarmLimits {
+        max_peers: cfg.swarm_max_peers,
+        chunks_per_peer: cfg.swarm_chunks_per_peer,
+        max_inflight: cfg.swarm_max_inflight,
+        chunk_timeout_ms: cfg.swarm_chunk_timeout_ms,
     };
-    // Read-only peers cannot push changes; ignore their entries entirely.
-    if peer_read_only {
-        return Ok(ApplyStats::default());
+    let width = if limits.parallel_enabled() {
+        limits.chunks_per_peer.min(limits.max_inflight).min(16)
+    } else {
+        1
+    };
+    let mut failed = Vec::new();
+    // Release the lock between groups so scans and user actions do not
+    // wait for a whole index page. Re-read access and selection on retries.
+    for group in entries.chunks(32) {
+        let _guard = node.lock_scan(folder_id).await;
+        let Some(folder) = node.get_folder(folder_id)? else {
+            return Ok(Vec::new());
+        };
+        if node
+            .inner
+            .db
+            .lock()
+            .unwrap()
+            .folder_peer_access(folder_id, peer_id)?
+            != Some(false)
+        {
+            return Ok(Vec::new());
+        }
+        let matcher =
+            tide_core::ignore::IgnoreMatcher::load(Path::new(&folder.path), &folder.excludes);
+        let batch = ReceiveBatch {
+            node,
+            io,
+            peer_id,
+            peer_name,
+            folder: &folder,
+            limits,
+            width: width as u32,
+            slots: tokio::sync::Semaphore::new(width),
+        };
+        let mut changed = false;
+        let mut remaining = group;
+        while !remaining.is_empty() && !node.is_shutting_down() {
+            let count = independent_files(remaining, width);
+            let (window, rest) = remaining.split_at(count);
+            remaining = rest;
+            // These futures are owned by the session. Dropping the session
+            // cancels the entire window before releasing the folder lock.
+            let results =
+                futures_util::future::join_all(window.iter().map(|w| batch.apply(w, &matcher)))
+                    .await;
+            for (w, result) in window.iter().zip(results) {
+                match result {
+                    Ok(applied) => changed |= applied,
+                    Err(e) => {
+                        if failed.is_empty() {
+                            node.add_event(
+                                Some(folder_id),
+                                "error",
+                                &format!("원격 변경 적용 실패, 다시 시도합니다 ({}): {e}", w.path),
+                            );
+                        }
+                        failed.push(w.clone());
+                    }
+                }
+            }
+        }
+        if changed {
+            node.bump_epoch();
+        }
     }
+    Ok(failed)
+}
 
-    // Serialize with local scans (watcher / API) for this folder.
-    let _guard = node.lock_scan(folder_id).await;
+/// Only overlap small independent regular files. Preserve order for duplicate
+/// paths, deletes and large transfers. Identical files share the first fetch.
+fn independent_files(entries: &[EntryWire], width: usize) -> usize {
+    let mut count = 0;
+    for w in entries.iter().take(width) {
+        if w.deleted
+            || w.size > chunker::DEFAULT_CHUNK_SIZE as u64
+            || entries[..count]
+                .iter()
+                .any(|prev| prev.path == w.path || prev.file_hash == w.file_hash)
+        {
+            break;
+        }
+        count += 1;
+    }
+    count.max(1)
+}
 
-    // Selective sync: paths excluded on this device are never downloaded.
-    let matcher = tide_core::ignore::IgnoreMatcher::load(
-        std::path::Path::new(&folder.path),
-        &folder.excludes,
-    );
+struct ReceiveBatch<'a> {
+    node: &'a Node,
+    io: &'a SessionIo,
+    peer_id: &'a str,
+    peer_name: &'a str,
+    folder: &'a Folder,
+    limits: crate::swarm::SwarmLimits,
+    width: u32,
+    slots: tokio::sync::Semaphore,
+}
 
-    let local: HashMap<String, Entry> = {
-        let db = node.inner.db.lock().unwrap();
-        db.list_entries(folder_id)?
-            .into_iter()
-            .map(|e| (e.path.clone(), e))
-            .collect()
-    };
-
-    let mut actions = Vec::new();
-    for w in &entries {
+impl ReceiveBatch<'_> {
+    async fn apply(
+        &self,
+        w: &EntryWire,
+        matcher: &tide_core::ignore::IgnoreMatcher,
+    ) -> Result<bool> {
+        let (node, folder) = (self.node, self.folder);
+        let folder_id = &folder.id;
         if !valid_wire_entry(w) {
             tracing::warn!("ignoring invalid remote entry {:?}", w.path);
-            continue;
+            return Ok(false);
         }
         if matcher.is_excluded(&w.path, false, &folder.selected_subpaths) {
-            continue;
+            return Ok(false);
         }
         let r = Entry::from(w);
-        let l = local.get(&r.path);
-        actions.push(decide(l, &r));
-    }
-
-    let mut stats = ApplyStats::default();
-    for action in actions {
-        match action {
+        let local = node
+            .inner
+            .db
+            .lock()
+            .unwrap()
+            .get_entry(folder_id, &r.path)?;
+        match decide(local.as_ref(), &r) {
             Action::None => {}
             Action::Converge(n) => {
                 let db = node.inner.db.lock().unwrap();
-                db.upsert_entry(folder_id, &n)?;
+                if n.deleted {
+                    let tx = db.conn().unchecked_transaction()?;
+                    db.upsert_entry(folder_id, &n)?;
+                    db.delete_partial(folder_id, &n.path)?;
+                    tx.commit()?;
+                } else {
+                    db.upsert_entry(folder_id, &n)?;
+                }
+                return Ok(
+                    local.is_none_or(|l| (l.version, l.device_id) != (n.version, n.device_id))
+                );
             }
             Action::ConflictLocalWin(l) => {
                 let db = node.inner.db.lock().unwrap();
@@ -183,122 +280,132 @@ pub(crate) async fn apply_remote_entries(
                         ),
                     )?;
                 }
-                stats.conflicts += 1;
             }
             Action::Apply {
                 remote,
                 local_old,
                 conflict_local,
             } => {
-                if let Some(loser) = &conflict_local {
-                    let cpath = create_conflict_copy(node, &folder, loser)?;
-                    node.add_event(
-                        Some(folder_id),
-                        "conflict",
-                        &format!(
-                            "충돌 사본 저장: {} → {} ({}이(가) 충돌 패배)",
-                            loser.path,
-                            cpath,
-                            sanitize_device_name(&node.device_name())
-                        ),
-                    );
-                    stats.conflicts += 1;
-                }
-                if remote.deleted {
-                    apply_delete(
-                        node,
-                        &folder,
-                        &remote,
-                        local_old.as_ref(),
-                        conflict_local.is_some(),
-                    )?;
-                    stats.deleted += 1;
+                // Verify the download before touching any user file.
+                let staged = if remote.deleted {
+                    None
                 } else {
-                    download_and_apply(
-                        node,
-                        io,
-                        &folder,
-                        &remote,
-                        local_old.as_ref(),
-                        conflict_local.is_some(),
-                        peer_name,
-                        peer_id,
-                    )
-                    .await?;
-                    stats.downloaded += 1;
+                    Some(stage_download(self, &remote).await?)
+                };
+                let preserved = preserve_if_needed(
+                    node,
+                    folder,
+                    &remote,
+                    local_old.as_ref(),
+                    conflict_local.as_ref(),
+                )?;
+                if let Some(file) = staged {
+                    commit_download(node, folder, &remote, local_old.as_ref(), preserved, file)?;
+                } else {
+                    apply_delete(node, folder, &remote, local_old.as_ref(), preserved)?;
                 }
-                stats.changed += 1;
+                return Ok(true);
             }
         }
+        Ok(false)
     }
-    if stats.changed > 0 {
-        node.bump_epoch();
-    }
-    Ok(stats)
 }
 
-/// Preserve the losing local content as `파일명 (충돌 - 기기명).확장자`.
-fn create_conflict_copy(node: &Node, folder: &Folder, loser: &Entry) -> Result<String> {
+/// The scan lock serializes tide writers, but an editor can save while
+/// downloading or between notifications. Check the actual bytes before
+/// replacing a file, even when size and timestamps still match the index.
+pub(crate) fn preserve_if_needed(
+    node: &Node,
+    folder: &Folder,
+    remote: &Entry,
+    indexed: Option<&Entry>,
+    conflict: Option<&Entry>,
+) -> Result<bool> {
     let root = PathBuf::from(&folder.path);
+    let src = safe_target_path(&root, &remote.path)?;
     let store = node.chunk_store(&folder.id);
-    let db = node.inner.db.lock().unwrap();
-    let exists = |cand: &str| -> bool {
-        root.join(cand).exists() || db.get_entry(&folder.id, cand).ok().flatten().is_some()
-    };
-    let cpath = conflict_path_unique(&loser.path, &node.device_name(), exists);
-    let target = safe_target_path(&root, &cpath)?;
-    let src = root.join(&loser.path);
-
-    let mut moved = false;
-    if let Ok(meta) = std::fs::symlink_metadata(&src) {
-        if meta.is_file() {
-            match std::fs::rename(&src, &target) {
-                Ok(()) => moved = true,
-                Err(_) => {
-                    std::fs::copy(&src, &target)?;
-                    std::fs::remove_file(&src)?;
-                    moved = true;
-                }
+    let (manifest, mtime) = match std::fs::symlink_metadata(&src) {
+        Ok(meta) if meta.is_file() => {
+            let old = indexed.filter(|e| !e.deleted);
+            let old_manifest = old
+                .map(|e| node.get_manifest(&e.file_hash))
+                .transpose()?
+                .flatten();
+            let m = chunker::scan_file(
+                &src,
+                old_manifest
+                    .as_ref()
+                    .map_or(folder.chunk_size, |m| m.chunk_size) as usize,
+                Some((&store, &folder.folder_key)),
+            )?;
+            if file_stamp(&src.symlink_metadata()?) != file_stamp(&meta) {
+                return Err(TideError::input(
+                    "file changed while checking for a conflict",
+                ));
             }
+            if m.file_hash == remote.file_hash
+                || (conflict.is_none() && indexed.is_some_and(|old| old.file_hash == m.file_hash))
+            {
+                return Ok(false);
+            }
+            (m, crate::util::mtime_ms(&meta))
         }
-    }
-    if !moved {
-        // Disk file missing: rebuild loser content from the chunk store.
-        if let Some(m) = db.get_manifest(&loser.file_hash)? {
-            chunker::write_file_from_chunks(&target, &m, |_, h| {
-                store.get_plaintext(h, &folder.folder_key)
-            })?;
-            set_mtime_ms(&target, loser.mtime_ms);
-        } else {
-            return Err(TideError::Corrupt(format!(
-                "cannot preserve conflicting file {}: content unavailable",
-                loser.path
-            )));
+        Ok(_) => return Err(TideError::input("destination is not a regular file")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let Some(old) = conflict else {
+                return Ok(false);
+            };
+            let m = node
+                .get_manifest(&old.file_hash)?
+                .ok_or_else(|| TideError::corrupt("conflicting file manifest missing"))?;
+            (m, old.mtime_ms)
         }
+        Err(e) => return Err(e.into()),
+    };
+
+    let cpath = {
+        let db = node.inner.db.lock().unwrap();
+        conflict_path_unique(&remote.path, &node.device_name(), |cand| {
+            root.join(cand).exists() || db.get_entry(&folder.id, cand).ok().flatten().is_some()
+        })
+    };
+    let target = safe_target_path(&root, &cpath)?;
+    // Link the original inode before replacing its name. Filesystems without
+    // hard links and already missing originals use a verified reconstruction.
+    if std::fs::hard_link(&src, &target).is_err() {
+        let tmp = StagedFile::beside(&target);
+        chunker::write_file_from_chunks(&tmp.0, &manifest, |_, h| {
+            store.get_plaintext(h, &folder.folder_key)
+        })?;
+        set_mtime_ms(&tmp.0, mtime);
+        if target.try_exists()? {
+            return Err(TideError::input("conflict destination already exists"));
+        }
+        std::fs::rename(&tmp.0, &target)?;
     }
-    // Make sure a manifest exists for the conflict copy's content.
-    if db.get_manifest(&loser.file_hash)?.is_none() {
-        let m = chunker::scan_file(
-            &target,
-            folder.chunk_size as usize,
-            Some((&store, &folder.folder_key)),
-        )?;
-        db.put_manifest(&m)?;
-    }
-    let conflict_entry = Entry {
+
+    let copy = Entry {
         path: cpath.clone(),
-        file_hash: loser.file_hash.clone(),
-        size: loser.size,
-        mtime_ms: loser.mtime_ms,
+        file_hash: manifest.file_hash.clone(),
+        size: manifest.size,
+        mtime_ms: mtime,
         version: 1,
         device_id: node.device_id(),
         deleted: false,
         synced_hash: None,
     };
-    db.upsert_entry(&folder.id, &conflict_entry)?;
-    db.add_version(&folder.id, loser, "conflict", node.config().history_limit)?;
-    db.add_journal(&folder.id, &cpath, "conflict", Some(&loser.file_hash))?;
-    Ok(cpath)
+    let db = node.inner.db.lock().unwrap();
+    let tx = db.conn().unchecked_transaction()?;
+    db.put_manifest(&manifest)?;
+    db.upsert_entry(&folder.id, &copy)?;
+    db.add_journal(&folder.id, &cpath, "conflict", Some(&copy.file_hash))?;
+    db.add_event(
+        Some(&folder.id),
+        "conflict",
+        &format!("충돌 사본 저장: {} → {cpath}", remote.path),
+    )?;
+    tx.commit()?;
+    Ok(true)
 }
 
 async fn fetch_manifest(
@@ -341,36 +448,70 @@ async fn fetch_manifest(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn download_and_apply(
-    node: &Node,
-    io: &SessionIo,
-    folder: &Folder,
-    r: &Entry,
-    local_old: Option<&Entry>,
-    had_conflict: bool,
-    peer_name: &str,
-    peer_id: &str,
-) -> Result<()> {
-    let folder_id = &folder.id;
-    let manifest = fetch_manifest(node, io, folder_id, &r.file_hash, r.size).await?;
-    {
-        let db = node.inner.db.lock().unwrap();
-        db.put_partial(folder_id, &r.path, &serde_json::to_string(&manifest)?)?;
+/// This extends the existing local partial JSON. Old readers still see a
+/// manifest, and old rows without a staging ID continue to protect chunks.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PartialFile {
+    #[serde(flatten)]
+    manifest: Manifest,
+    #[serde(default)]
+    staging_id: Option<String>,
+}
+
+pub(crate) fn clean_interrupted_files(node: &Node, folder: &Folder) -> Result<()> {
+    let root = Path::new(&folder.path);
+    for (path, json) in node.list_partials(&folder.id)? {
+        let pending: PartialFile = serde_json::from_str(&json)?;
+        let Some(id) = pending.staging_id else {
+            continue;
+        };
+        if id.len() != 16 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(TideError::corrupt("invalid partial file id"));
+        }
+        let file =
+            tide_core::paths::join_checked(root, &path)?.with_file_name(format!(".tide.tmp.{id}"));
+        // A user's own temporary file must never be swept by prefix. Only a
+        // recorded regular file, still inside the original root, is eligible.
+        match file.symlink_metadata() {
+            Ok(m) if m.is_file() && file.canonicalize()? == file => std::fs::remove_file(file)?,
+            Ok(_) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
     }
+    Ok(())
+}
+
+async fn stage_download(batch: &ReceiveBatch<'_>, r: &Entry) -> Result<StagedFile> {
+    let (node, io, folder) = (batch.node, batch.io, batch.folder);
+    let (peer_name, peer_id) = (batch.peer_name, batch.peer_id);
+    let folder_id = &folder.id;
+    let staging_id = random_hex(8);
+    let partial = PartialFile {
+        manifest: fetch_manifest(node, io, folder_id, &r.file_hash, r.size).await?,
+        staging_id: Some(staging_id.clone()),
+    };
+    {
+        let json = serde_json::to_string(&partial)?;
+        let db = node.inner.db.lock().unwrap();
+        db.put_partial(folder_id, &r.path, &json)?;
+    }
+    let manifest = partial.manifest;
     let store = node.chunk_store(folder_id);
     let total_chunks = manifest.chunks.len();
     let total_bytes = manifest.size;
     let started = now_ms();
 
     // P1: parallel chunk reception across connected peers sharing this folder.
-    let cfg = node.config();
-    let limits = crate::swarm::SwarmLimits {
-        max_peers: cfg.swarm_max_peers,
-        chunks_per_peer: cfg.swarm_chunks_per_peer,
-        max_inflight: cfg.swarm_max_inflight,
-        chunk_timeout_ms: cfg.swarm_chunk_timeout_ms,
-    };
+    // A small file can still contain many chunks on a differently configured
+    // peer. Give its swarm the whole window instead of multiplying limits.
+    let slots = if total_chunks > 1 { batch.width } else { 1 };
+    let _permit = batch
+        .slots
+        .acquire_many(slots)
+        .await
+        .expect("batch stays open");
+    let limits = batch.limits;
     let swarm_peers = if limits.parallel_enabled() {
         node.swarm_peers_for_folder(folder_id, peer_id, limits.max_peers)
     } else {
@@ -381,6 +522,15 @@ async fn download_and_apply(
     } else {
         swarm_peers.len().min(limits.max_peers)
     };
+    // The parent session can be cancelled while waiting on the network.
+    // Keep verified partials on disk, but never leave a live transfer behind.
+    struct ActiveTransfer<'a>(&'a Node, &'a str, &'a str);
+    impl Drop for ActiveTransfer<'_> {
+        fn drop(&mut self) {
+            self.0.transfer_remove(self.1, self.2);
+        }
+    }
+    let _active = ActiveTransfer(node, folder_id, &r.path);
     node.transfer_set(TransferInfo {
         folder_id: folder_id.clone(),
         path: r.path.clone(),
@@ -491,7 +641,7 @@ async fn download_and_apply(
         // Legacy sequential path (swarm limits at 0/1, or no usable peer).
         let mut done_chunks = 0usize;
         for hash in &manifest.chunks {
-            if !store.has(hash) {
+            if !store.has_verified(hash, &folder.folder_key)? {
                 let resp = io
                     .request(|req_id| Wire::NeedChunk {
                         req_id,
@@ -531,23 +681,29 @@ async fn download_and_apply(
     // Assemble the file in a temp file next to the target, then rename atomically.
     let root = PathBuf::from(&folder.path);
     let target = safe_target_path(&root, &r.path)?;
-    let tmp = target.with_file_name(format!(".tide.tmp.{}", random_hex(8)));
-    if let Err(e) = chunker::write_file_from_chunks(&tmp, &manifest, |_, h| {
+    let tmp = StagedFile(target.with_file_name(format!(".tide.tmp.{staging_id}")));
+    chunker::write_file_from_chunks(&tmp.0, &manifest, |_, h| {
         store.get_plaintext(h, &folder.folder_key)
-    }) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
+    })?;
     let want_mtime = if r.mtime_ms > 0 { r.mtime_ms } else { now_ms() };
-    set_mtime_ms(&tmp, want_mtime);
-    if let Err(e) = std::fs::rename(&tmp, &target) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e.into());
-    }
-    let disk_mtime = path_mtime_ms(&target);
+    set_mtime_ms(&tmp.0, want_mtime);
+    Ok(tmp)
+}
 
-    {
+fn commit_download(
+    node: &Node,
+    folder: &Folder,
+    r: &Entry,
+    local_old: Option<&Entry>,
+    had_conflict: bool,
+    tmp: StagedFile,
+) -> Result<()> {
+    let folder_id = &folder.id;
+    let target = safe_target_path(std::path::Path::new(&folder.path), &r.path)?;
+    tmp.install(&target, true, |meta| {
+        let disk_mtime = mtime_ms(meta);
         let db = node.inner.db.lock().unwrap();
+        let tx = db.conn().unchecked_transaction()?;
         if let Some(o) = local_old {
             if !o.deleted {
                 db.add_version(
@@ -577,6 +733,7 @@ async fn download_and_apply(
             synced_hash: Some(r.file_hash.clone()),
         };
         db.upsert_entry(folder_id, &entry)?;
+        db.set_file_stamp(folder_id, &entry.path, &file_stamp(meta))?;
         db.add_journal(folder_id, &r.path, "remote_put", Some(&r.file_hash))?;
         db.add_event(
             Some(folder_id),
@@ -588,9 +745,9 @@ async fn download_and_apply(
             &format!("원격 파일 수신: {} ({}바이트)", r.path, r.size),
         )?;
         db.delete_partial(folder_id, &r.path)?;
-    }
-    node.transfer_remove(folder_id, &r.path);
-    Ok(())
+        tx.commit()?;
+        Ok(())
+    })
 }
 
 fn apply_delete(
@@ -601,27 +758,31 @@ fn apply_delete(
     preserved_as_conflict: bool,
 ) -> Result<()> {
     let root = PathBuf::from(&folder.path);
-    let target = root.join(&r.path);
-    let mut trashed_blob: Option<String> = None;
-
-    if !preserved_as_conflict {
-        if let Ok(meta) = std::fs::symlink_metadata(&target) {
-            if meta.is_file() {
-                let blob_name = format!("{}.blob", random_hex(16));
-                let blob_path = node.inner.trash_dir.join(&blob_name);
-                match std::fs::rename(&target, &blob_path) {
-                    Ok(()) => {}
-                    Err(_) => {
-                        std::fs::copy(&target, &blob_path)?;
-                        std::fs::remove_file(&target)?;
-                    }
-                }
-                trashed_blob = Some(blob_name);
-            }
+    let target = safe_target_path(&root, &r.path)?;
+    // Do not unlink a user file before the trash record, history and
+    // tombstone have been accepted by SQLite. A cross-device copy also
+    // completes before we take the DB mutex.
+    let mut trashed_blob = None;
+    let backup = match std::fs::symlink_metadata(&target) {
+        Ok(meta) if meta.is_file() => {
+            let staged = if preserved_as_conflict {
+                StagedFile::beside(&target)
+            } else {
+                let name = format!("{}.blob", random_hex(16));
+                let path = node.inner.trash_dir.join(&name);
+                trashed_blob = Some(name);
+                StagedFile(path)
+            };
+            staged.snapshot(&target)?;
+            Some(staged)
         }
-    }
+        Ok(_) => return Err(TideError::input("destination is not a regular file")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
 
     let db = node.inner.db.lock().unwrap();
+    let tx = db.conn().unchecked_transaction()?;
     if let Some(o) = local_old {
         if !o.deleted {
             db.add_version(
@@ -636,10 +797,18 @@ fn apply_delete(
             )?;
         }
     }
-    if let Some(blob) = trashed_blob {
-        let size = local_old.map(|o| o.size).unwrap_or(0);
-        let hash = local_old.map(|o| o.file_hash.clone()).unwrap_or_default();
-        db.add_trash(&folder.id, &r.path, &blob, size, &hash, &r.device_id)?;
+    if let Some(blob) = &trashed_blob {
+        let old = local_old
+            .filter(|e| !e.deleted)
+            .ok_or_else(|| TideError::input("unindexed file appeared during deletion"))?;
+        db.add_trash(
+            &folder.id,
+            &r.path,
+            blob,
+            old.size,
+            &old.file_hash,
+            &r.device_id,
+        )?;
     }
     let new_version = local_old
         .map(|o| o.version.max(r.version))
@@ -663,8 +832,26 @@ fn apply_delete(
         &format!("원격 삭제: {}", r.path),
     )?;
     db.delete_partial(&folder.id, &r.path)?;
-    drop(db);
-    node.transfer_remove(&folder.id, &r.path);
+    if let Some(backup) = backup {
+        std::fs::remove_file(&target)?;
+        if let Err(err) = tx.commit() {
+            // Restore even when trash and the sync root are on different volumes.
+            let undo = StagedFile::beside(&target);
+            if let Err(e) = undo
+                .snapshot(&backup.0)
+                .and_then(|_| undo.install(&target, false, |_| Ok(())))
+            {
+                let retained = backup.keep();
+                tracing::error!(?retained, "could not roll back delete: {e}");
+            }
+            return Err(err.into());
+        }
+        if trashed_blob.is_some() {
+            backup.keep();
+        }
+    } else {
+        tx.commit()?;
+    }
     Ok(())
 }
 
@@ -731,6 +918,64 @@ mod tests {
             }
             _ => panic!("expected converge"),
         }
+    }
+
+    #[test]
+    fn stale_snapshot_does_not_revert_a_newer_synced_file() {
+        let newer = e("x", "updated", 3, "A", Some("updated"));
+        for marker in [Some("old"), Some("base")] {
+            let older = e("x", "old", 2, "B", marker);
+            assert!(matches!(decide(Some(&newer), &older), Action::None));
+        }
+    }
+
+    #[test]
+    fn local_tombstone_is_never_copied_as_a_conflicting_file() {
+        let mut gone = e("x", "", 2, "A", Some("base"));
+        gone.deleted = true;
+        let edited = e("x", "edit", 2, "B", Some("base"));
+        assert!(matches!(
+            decide(Some(&gone), &edited),
+            Action::Apply {
+                conflict_local: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn acknowledgement_from_third_peer_does_not_hide_a_conflict() {
+        for local_marker in [Some("base"), Some("offline")] {
+            let l = e("x", "offline", 2, "A", local_marker);
+            let r = e(
+                "x",
+                "already replicated",
+                2,
+                "B",
+                Some("already replicated"),
+            );
+            assert!(matches!(
+                decide(Some(&l), &r),
+                Action::Apply {
+                    conflict_local: Some(_),
+                    ..
+                }
+            ));
+            assert!(!matches!(decide(Some(&r), &l), Action::Apply { .. }));
+        }
+    }
+
+    #[test]
+    fn edit_based_on_our_unacknowledged_file_is_not_a_conflict() {
+        let l = e("x", "fresh", 1, "A", None);
+        let r = e("x", "edited", 2, "B", Some("fresh"));
+        assert!(matches!(
+            decide(Some(&l), &r),
+            Action::Apply {
+                conflict_local: None,
+                ..
+            }
+        ));
     }
 
     #[test]

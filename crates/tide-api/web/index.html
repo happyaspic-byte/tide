@@ -18,7 +18,7 @@
   h1 span { color: var(--accent); }
   .dev { color: var(--muted); font-size: 13px; }
   .dev b { color: var(--text); font-weight: 600; }
-  main { max-width: 1200px; margin: 0 auto; padding: 20px 24px 60px; display: grid; grid-template-columns: repeat(12, 1fr); gap: 16px; }
+  main { max-width: 1200px; margin: 0 auto; padding: 20px 24px 60px; display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 16px; }
   section { grid-column: span 12; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 16px 18px; }
   @media (min-width: 900px) { section.half { grid-column: span 6; } }
   section h2 { margin: 0 0 12px; font-size: 15px; color: var(--muted); font-weight: 600; display: flex; justify-content: space-between; align-items: center; }
@@ -59,6 +59,23 @@
   .toast.show { display: block; }
   .toast.err { border-color: #6b2d2d; color: #ffb3b3; }
   code { background: #0c1628; padding: 1px 5px; border-radius: 5px; }
+  section, .row > *, header > *, .event > span { min-width: 0; overflow-wrap: anywhere; }
+  .file-rows { max-height: 330px; overflow: auto; margin: 10px 0; }
+  .file-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 10px; align-items: center; padding: 8px 0; border-bottom: 1px solid var(--line); }
+  .file-row .mono { color: var(--text); overflow-wrap: anywhere; }
+  .file-pager { display: flex; justify-content: end; gap: 8px; }
+  .file-pager span { margin-right: auto; align-self: center; }
+  @media (max-width: 560px) {
+    header, main { padding: 14px 12px; }
+    section { padding: 14px; }
+    .stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+    .stat .n { font-size: 17px; }
+    .event { flex-wrap: wrap; gap: 4px 8px; }
+    .event > span:last-child { width: 100%; }
+    .file-row { gap: 6px; font-size: 12px; }
+    button { min-height: 36px; }
+    .toast { left: 12px; right: 12px; }
+  }
 </style>
 </head>
 <body>
@@ -99,6 +116,27 @@
     </form>
   </section>
 
+  <section id="filePanel" hidden>
+    <h2><span id="fileTitle">파일</span> <button class="ghost" onclick="closeFiles()">닫기</button></h2>
+    <div class="row between">
+      <label class="chk"><input type="checkbox" id="showDeleted" onchange="showFiles(fileView.id, this.checked)"> 삭제 기록만 보기</label>
+      <button class="ghost" onclick="showFiles(fileView.id, fileView.deleted)">처음부터 새로고침</button>
+    </div>
+    <div id="fileRows" class="file-rows muted" aria-live="polite"></div>
+    <div class="file-pager">
+      <span class="muted" id="fileCount"></span>
+      <button class="ghost" id="filesPrev">이전</button>
+      <button class="ghost" id="filesNext">다음</button>
+    </div>
+  </section>
+
+  <section id="historyPanel" hidden>
+    <h2><span>파일 이력 <span id="historyTitle" class="mono"></span></span>
+      <button class="ghost" onclick="closeHistory()">이력 닫기</button>
+    </h2>
+    <div id="history" class="muted"></div>
+  </section>
+
   <section class="half">
     <h2>초대 링크로 합류</h2>
     <form class="inline" onsubmit="joinFolder(event)">
@@ -129,17 +167,15 @@
     <div id="events" class="events muted">없음</div>
   </section>
 
-  <section id="historyPanel" style="display:none">
-    <h2>히스토리 <span id="historyTitle" class="muted mono"></span></h2>
-    <div id="history" class="muted"></div>
-  </section>
 </main>
 
-<div class="toast" id="toast"></div>
+<div class="toast" id="toast" role="status"></div>
 
 <script>
 let state = null;
 let historyCtx = null;
+let fileView = null;
+const gcRunning = new Set();
 const API_TOKEN = new URLSearchParams(location.search).get('token') || '';
 
 function esc(s) {
@@ -202,7 +238,10 @@ function render() {
     <div class="stat"><div class="n">${s.peers.filter(p=>p.connected).length}/${s.peers.length}</div><div class="l">연결된 피어</div></div>
     <div class="stat"><div class="n">${st.chunks_served}</div><div class="l">보낸 청크</div></div>
     <div class="stat"><div class="n">${st.chunks_received}</div><div class="l">받은 청크</div></div>
-    <div class="stat"><div class="n">${fmtBytes((st.bytes_received||0) + (st.bytes_served||0))}</div><div class="l">누적 전송량</div></div>
+    <div class="stat"><div class="n">${fmtBytes((st.bytes_received||0) + (st.bytes_served||0))}</div><div class="l">청크 전송량</div></div>
+    <div class="stat"><div class="n">${st.index_entries_sent||0}</div><div class="l">보낸 색인 항목</div></div>
+    <div class="stat"><div class="n">${st.incremental_scans||0}</div><div class="l">부분 스캔</div></div>
+    <div class="stat"><div class="n">${st.full_scans||0}</div><div class="l">전체 스캔</div></div>
   `;
 
   const tr = s.transfers || [];
@@ -218,20 +257,24 @@ function render() {
 
   document.getElementById('reqCount').textContent = (s.pending_write_requests||0);
 
+  if (fileView && !s.folders.some(f => f.id === fileView.id)) closeFiles();
   const foldersEl = document.getElementById('folders');
   foldersEl.innerHTML = s.folders.length ? s.folders.map(f => `
     <div class="card">
       <div class="row between">
         <div>
           <b>${esc(f.name)}</b>
+          ${f.pending_join ? '<span class="badge warn">합류 대기 중</span>' : ''}
           <span class="badge ${f.read_only?'ro':'ok'}">${f.read_only?'읽기전용':'읽기/쓰기'}</span>
           <span class="badge">${f.role==='owner'?'내 폴더':'공유받음'}</span>
           ${f.excludes.length ? `<span class="badge warn">제외 ${f.excludes.length}</span>` : ''}
         </div>
         <div class="row">
+          <button class="ghost" onclick="showFiles('${f.id}')">파일 보기</button>
           <button class="ghost" onclick="rescan('${f.id}')">다시 스캔</button>
+          <button class="ghost" onclick="collectChunks('${f.id}')" ${gcRunning.has(f.id)?'disabled':''}>청크 정리</button>
           ${f.role==='owner' ? `<button class="ghost" onclick="invite('${f.id}', false)">초대 링크</button><button class="ghost" onclick="invite('${f.id}', true)">읽기전용 초대</button>` : ''}
-          <button class="danger" onclick="removeFolder('${f.id}', '${esc(f.name)}')">제거</button>
+          <button class="danger" onclick="removeFolder('${f.id}')">제거</button>
         </div>
       </div>
       <div class="path">${esc(f.path)}</div>
@@ -322,10 +365,84 @@ async function addFolder(ev) {
   } catch (e) { toast('폴더 추가 실패: ' + e.message, true); }
 }
 
-async function removeFolder(id, name) {
+async function removeFolder(id) {
+  const name = state.folders.find(f => f.id === id)?.name || id;
   if (!confirm(`'${name}' 폴더를 tide에서 제거할까요? (로컬 파일은 그대로 남습니다)`)) return;
   try { await api('DELETE', '/folders/' + id); toast('폴더 제거됨'); poll(); }
   catch (e) { toast('제거 실패: ' + e.message, true); }
+}
+
+async function collectChunks(id) {
+  if (gcRunning.has(id)) return;
+  gcRunning.add(id);
+  try {
+    const path = '/folders/' + id + '/gc';
+    toast('정리할 수 있는 청크를 확인하고 있습니다.');
+    const preview = await api('POST', path, {});
+    if (!preview.eligible_chunks) {
+      toast('정리할 청크가 없습니다.');
+      return;
+    }
+    const name = state.folders.find(f => f.id === id)?.name || id;
+    const message = `${name}에서 사용하지 않는 청크 ${preview.eligible_chunks}개(${fmtBytes(preview.eligible_bytes)})를 정리할까요?\n24시간 이상 지난 청크만 다시 검사해 정리합니다. 이력과 휴지통, 이어받기에 필요한 청크는 유지합니다.`;
+    if (!confirm(message)) { toast('청크 정리를 취소했습니다.'); return; }
+    const result = await api('POST', path, { apply:true });
+    toast(`청크 ${result.removed_chunks}개를 정리해 ${fmtBytes(result.removed_bytes)}를 확보했습니다.`);
+  } catch (e) { toast('청크 정리 실패: ' + e.message, true); }
+  finally { gcRunning.delete(id); poll(); }
+}
+
+function closeHistory() {
+  historyCtx = null;
+  document.getElementById('historyPanel').hidden = true;
+}
+
+function closeFiles() {
+  fileView = null;
+  document.getElementById('filePanel').hidden = true;
+  closeHistory();
+}
+
+async function showFiles(id, deleted=false, after='', previous=[]) {
+  const ctx = { id, deleted, after, previous, rows:[] };
+  fileView = ctx;
+  closeHistory();
+  const panel = document.getElementById('filePanel');
+  const rows = document.getElementById('fileRows');
+  const count = document.getElementById('fileCount');
+  const back = document.getElementById('filesPrev');
+  const next = document.getElementById('filesNext');
+  const name = state.folders.find(f => f.id === id)?.name || id;
+  panel.hidden = false;
+  document.getElementById('fileTitle').textContent = name + (deleted ? ' · 삭제 기록' : ' · 파일');
+  document.getElementById('showDeleted').checked = deleted;
+  back.disabled = next.disabled = true;
+  count.textContent = '';
+  rows.textContent = '불러오는 중…';
+  panel.scrollIntoView({block:'nearest'});
+  try {
+    const query = new URLSearchParams({limit:50, after, deleted});
+    const page = await api('GET', `/folders/${id}/files?${query}`);
+    if (fileView !== ctx) return;
+    ctx.rows = deleted ? page.tombstones : page.files;
+    rows.innerHTML = ctx.rows.length ? ctx.rows.map((file, i) => `
+      <div class="file-row">
+        <span class="mono">${esc(file.path)}</span>
+        <span>v${file.version}${deleted?'':' · '+fmtBytes(file.size)}</span>
+        <button class="ghost" data-row="${i}">이력</button>
+      </div>`).join('') : (deleted ? '삭제 기록이 없습니다.' : '색인된 파일이 없습니다.');
+    rows.querySelectorAll('[data-row]').forEach(button => {
+      button.onclick = () => showHistory(id, ctx.rows[button.dataset.row].path);
+    });
+    rows.scrollTop = 0;
+    count.textContent = `${previous.length + 1}쪽 · ${ctx.rows.length}개`;
+    back.disabled = !previous.length;
+    next.disabled = !page.next_after;
+    back.onclick = () => showFiles(id, deleted, previous[previous.length-1], previous.slice(0,-1));
+    next.onclick = () => showFiles(id, deleted, page.next_after, [...previous, after]);
+  } catch (e) {
+    if (fileView === ctx) rows.textContent = '파일 조회 실패: ' + e.message;
+  }
 }
 
 async function rescan(id, allowMassDelete) {
@@ -339,9 +456,11 @@ async function rescan(id, allowMassDelete) {
 }
 
 async function confirmDeletes(id) {
+  const revision = state.folders.find(f => f.id === id)?.pending_mass_delete?.revision;
+  if (!revision) { await poll(); return; }
   if (!confirm('보류된 대량 삭제를 확인하고 다른 기기로 전파할까요? 피어에서는 삭제가 휴지통으로 이동합니다.')) return;
   try {
-    const r = await api('POST', '/folders/' + id + '/confirm-deletes', {});
+    const r = await api('POST', '/folders/' + id + '/confirm-deletes', { revision });
     toast(`대량 삭제 확인됨: ${r.removed}개 파일 삭제를 전파했습니다`);
     poll();
   } catch (e) { toast('삭제 확인 실패: ' + e.message, true); }
@@ -367,7 +486,9 @@ async function joinFolder(ev) {
     document.getElementById('joinLink').value = '';
     document.getElementById('joinPath').value = '';
     document.getElementById('joinPreserve').checked = false;
-    toast(`폴더에 합류했습니다: ${f.name}${f.read_only ? ' (읽기전용)' : ''}`);
+    toast(f.pending_join
+      ? `${f.name} 합류 대기 중입니다. 연결되면 자동으로 재시도합니다.`
+      : `폴더에 합류했습니다: ${f.name}${f.read_only ? ' (읽기전용)' : ''}`);
     poll();
   } catch (e) { toast('합류 실패: ' + e.message, true); }
 }
@@ -401,7 +522,7 @@ async function restoreTrash(id) {
 
 async function showHistory(folderId, path) {
   historyCtx = { folderId, path };
-  document.getElementById('historyPanel').style.display = 'block';
+  document.getElementById('historyPanel').hidden = false;
   document.getElementById('historyTitle').textContent = path;
   loadHistory(historyCtx);
   document.getElementById('historyPanel').scrollIntoView({ behavior: 'smooth' });
@@ -409,15 +530,17 @@ async function showHistory(folderId, path) {
 async function loadHistory(ctx) {
   try {
     const data = await api('GET', `/folders/${ctx.folderId}/history?path=${encodeURIComponent(ctx.path)}`);
+    if (ctx !== historyCtx) return;
     const vs = data.versions || [];
     document.getElementById('history').innerHTML = vs.length ? vs.map(v => `
       <div class="card row between">
         <div><b>v${v.version}</b> · ${fmtTime(v.created_at)} · ${v.reason} · ${fmtBytes(v.size)} · <span class="mono">${esc(v.file_hash.slice(0,12))}…</span></div>
-        <button class="ghost" onclick="restoreVersion('${ctx.folderId}','${esc(ctx.path)}',${v.id})">이 버전으로 복원</button>
+        <button class="ghost" onclick="restoreVersion(historyCtx.folderId, historyCtx.path, ${v.id})">이 버전으로 복원</button>
       </div>`).join('') : '<span class="muted">이력 없음</span>';
-  } catch (e) { document.getElementById('history').textContent = e.message; }
+  } catch (e) { if (ctx === historyCtx) document.getElementById('history').textContent = e.message; }
 }
 async function restoreVersion(folderId, path, versionId) {
+  if (!confirm(`${path} 파일을 이 버전으로 복원할까요? 변경 사항이 다른 기기에도 전파됩니다.`)) return;
   try { await api('POST', `/folders/${folderId}/restore`, { path, version_id: versionId }); toast('버전을 복원했습니다 — 다른 기기로도 전파됩니다'); poll(); }
   catch (e) { toast('복원 실패: ' + e.message, true); }
 }

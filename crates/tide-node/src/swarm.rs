@@ -117,7 +117,7 @@ where
     let mut queued: HashSet<String> = HashSet::new();
     let mut remaining_positions = 0usize;
     for h in &manifest.chunks {
-        if !store.has(h) && queued.insert(h.clone()) {
+        if queued.insert(h.clone()) && !store.has_verified(h, folder_key)? {
             queue.push_back(h.clone());
             remaining_positions += freq[h];
         }

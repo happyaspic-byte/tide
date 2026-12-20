@@ -18,8 +18,109 @@ pub fn mtime_ms(meta: &std::fs::Metadata) -> i64 {
         .unwrap_or(0)
 }
 
-pub fn path_mtime_ms(path: &Path) -> i64 {
-    std::fs::metadata(path).map(|m| mtime_ms(&m)).unwrap_or(0)
+/// Local-only identity of a disk revision. Millisecond mtimes and sizes
+/// alone cannot distinguish a quick save or an atomic replacement.
+pub fn file_stamp(meta: &std::fs::Metadata) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        format!(
+            "{}:{}:{}:{}:{}:{}:{}",
+            meta.dev(),
+            meta.ino(),
+            meta.len(),
+            meta.mtime(),
+            meta.mtime_nsec(),
+            meta.ctime(),
+            meta.ctime_nsec()
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        format!("{}:{:?}:{:?}", meta.len(), meta.modified(), meta.created())
+    }
+}
+
+/// Same-directory staging makes the final rename atomic. Failed assembly
+/// and cancelled requests never leave a partially written user file.
+pub(crate) struct StagedFile(pub PathBuf);
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        if !self.0.as_os_str().is_empty() {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+}
+
+impl StagedFile {
+    pub fn beside(target: &Path) -> Self {
+        Self(target.with_file_name(format!(".tide.tmp.{}", random_hex(8))))
+    }
+
+    /// Copy across filesystems only when the cheap hard-link path fails.
+    pub fn snapshot(&self, from: &Path) -> Result<()> {
+        if std::fs::hard_link(from, &self.0).is_err() {
+            std::fs::copy(from, &self.0)?;
+        }
+        Ok(())
+    }
+
+    /// Transfer ownership to a durable record or leave a recovery copy.
+    pub fn keep(mut self) -> PathBuf {
+        std::mem::take(&mut self.0)
+    }
+
+    /// Keep the previous bytes until the database transaction succeeds.
+    /// A hard link is cheap even when the old file is very large.
+    pub fn install<T>(
+        self,
+        target: &Path,
+        replace: bool,
+        commit: impl FnOnce(&std::fs::Metadata) -> Result<T>,
+    ) -> Result<T> {
+        use std::fs;
+
+        let previous = match fs::symlink_metadata(target) {
+            Ok(meta) if replace && meta.is_file() => {
+                let backup = Self::beside(target);
+                backup.snapshot(target)?;
+                Some(backup)
+            }
+            Ok(_) => return Err(TideError::input("destination already exists")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        if previous.is_some() {
+            fs::rename(&self.0, target)?;
+        } else if fs::hard_link(&self.0, target).is_ok() {
+            // Unlink the temporary name before recording the change timestamp.
+            drop(self);
+        } else {
+            // A filesystem without hard links still needs a no-clobber check.
+            fs::File::create_new(target)?;
+            if let Err(e) = fs::rename(&self.0, target) {
+                let _ = fs::remove_file(target);
+                return Err(e.into());
+            }
+        }
+        let result = target
+            .metadata()
+            .map_err(TideError::from)
+            .and_then(|meta| commit(&meta));
+        if result.is_err() {
+            if let Some(previous) = previous {
+                if let Err(e) = fs::rename(&previous.0, target) {
+                    // Do not delete the only surviving backup if rollback itself fails.
+                    let retained = previous.keep();
+                    tracing::error!(?retained, "could not restore previous file: {e}");
+                }
+            } else if let Err(e) = fs::remove_file(target) {
+                tracing::error!(?target, "could not undo file installation: {e}");
+            }
+        }
+        result
+    }
 }
 
 pub fn set_mtime_ms(path: &Path, ms: i64) {

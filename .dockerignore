@@ -1,0 +1,7 @@
+# Only the Rust workspace and its embedded dashboard are build inputs.
+**
+!Cargo.toml
+!Cargo.lock
+!crates/
+!crates/**
+!LICENSE

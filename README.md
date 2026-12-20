@@ -2,7 +2,7 @@
 
 **tide**는 Tailscale 위에서 동작하는 자체 구현 파일 동기화 도구(MVP)다. Resilio Sync 대체를 목표로 2026년에 클린룸으로 새로 작성했으며, 폴더 단위 양방향 동기화·토렌트 방식 청크 전송(분할·해시 검증·이어받기)·기기 ed25519 신원 기반 TLS(mTLS)·초대 링크·충돌 사본·히스토리/휴지통·선택 동기화·읽기전용 공유(쓰기 승인제)·초기 합류 보호·대량 삭제 가드·기본 제외 목록·여러 피어에서의 병렬 청크 수신을 제공한다. 관리 평면은 CLI(`tide`/`tidectl`), REST API, 내장 웹 대시보드다.
 
-> 이 저장소는 **MVP**다. 단위·통합 테스트는 모두 통과하지만, 실제 시놀로지 NAS·모바일에서는 아직 실행 검증하지 않았다. 속도·대역폭·CPU/메모리 부하 수치는 측정하지 않았으며 문서에도 적지 않는다.
+> Linux에서 두 프로세스 간 파일 10만 개 전송, 강제 종료 후 1 GiB 이어받기, 두 Docker 컨테이너 간 양방향 동기화를 확인했다. [검증 방법과 결과](docs/VALIDATION.md)에 환경과 측정 범위를 정리했다. 실제 DS920+·모바일·Tailscale 경로의 속도와 장기 안정성은 아직 검증하지 않았다.
 
 ---
 
@@ -11,9 +11,9 @@
 ```
 관리 평면   tide-cli (tide/tidectl) · tide-api (REST, axum) · 정적 웹 대시보드
              ── 폴더·피어·설정·이벤트·진행률·히스토리·휴지통·쓰기 승인
-동기화 계층  폴더 스캔 · 변경 감지(notify + 재스캔) · 변경 저널 · 파일 인덱스(SQLite WAL)
+동기화 계층  폴더 스캔 · 변경 경로 감시와 전체 재검사 · 변경 저널 · 파일 인덱스(SQLite WAL)
              · 버전/충돌/휴지통 · 선택 동기화(.tideignore, 기기별 제외, 하위 경로)
-세션 계층    피어 세션 · 기기 ed25519 신원 · rustls mTLS(자체 서명 ed25519 인증서)
+세션 계층    피어 세션 · 증분 인덱스 전송 · 기기 ed25519 신원 · rustls mTLS(자체 서명 ed25519 인증서)
              · Signed Hello/HelloAck(논스 바인딩) · 폴더별 ACL
 전송 계층    자체 청커(BLAKE3, 기본 256 KiB 고정 청크) · manifest(피스맵) · 해시 검증
              · 청크 단위 이어받기 · ChaCha20-Poly1305 폴더 키 암호화
@@ -37,15 +37,15 @@ Resilio의 토렌트식 청크 전송 개념을 따르되, BitTorrent 프로토�
 
 ## 2. 빌드
 
-요구사항: Rust(stable, 1.75+), C 컴파일러(gcc/clang/zig cc 등 — `rusqlite` 번들 SQLite 컴파일에 필요).
+Rust stable 1.89 이상과 C 컴파일러가 필요하다. TLS 클라이언트와 서버는 모두 `ring`을 사용하며 CMake가 필요 없다. 데이터 디렉터리 잠금에 표준 라이브러리의 `File::try_lock`을 쓰고, `rusqlite`는 SQLite를 함께 빌드한다.
 
 ```sh
-cargo build --release
-# 결과물: target/release/tide , target/release/tidectl
-cargo test --workspace
+cargo build --workspace --release --locked
+cargo test --workspace --locked
+export PATH="$PWD/target/release:$PATH"
 ```
 
-`Cargo.lock`이 저장되어 있어 `--locked` 빌드가 가능하다. `Dockerfile`도 포함되어 있다(`docker build -t tide:0.1.0 .`).
+빌드 결과는 `target/release/tide`와 `target/release/tidectl`이다. Docker BuildKit 또는 정적 바이너리를 사용한 설치는 §7.1을 참고한다.
 
 ---
 
@@ -54,18 +54,20 @@ cargo test --workspace
 두 기기가 같은 Tailscale tailnet에 있고, 서로의 tailnet IP로 7654 포트에 닿는다고 가정한다. 데이터 디렉터리 기본값은 `~/.tide`(환경변수 `TIDE_DATA_DIR`).
 
 ```sh
-# 기기 A (예: NAS) — 피어 리스너와 관리 API를 tailnet 주소에만 연다
-tide serve --data-dir ~/.tide \
-  --listen 100.64.0.2:7654 --advertise-addr 100.64.0.2:7654 \
-  --api-listen 100.64.0.2:8787 --api-token '<긴 랜덤 토큰>' --device-name nas
+# 기기 A의 첫 번째 터미널에서 데몬 실행. 관리 API는 기본 루프백 주소를 유지한다.
+tide serve --data-dir ~/.tide --device-name nas \
+  --listen 100.64.0.2:7654 --advertise-addr 100.64.0.2:7654
 
-# 기기 A에서 폴더 추가 → 색인 → 초대 링크 발급 (링크는 지금 한 번만 전체 표시된다)
+# 기기 A의 두 번째 터미널에서 폴더 등록과 초대 링크 발급
 tide folder add ~/Docs --name Docs
-tide invite Docs                 # 기본: 1회용 · 24시간 만료 · 읽기/쓰기
-# 읽기전용(쓰기 승인제)으로 공유하려면:  tide invite Docs --read-only
+tide invite Docs
+# 읽기 전용 공유가 필요하면 tide invite Docs --read-only
 
-# 기기 B
-tide serve --data-dir ~/.tide --listen 100.64.0.3:7654 --advertise-addr 100.64.0.3:7654 --no-tailscale
+# 기기 B의 첫 번째 터미널
+tide serve --data-dir ~/.tide \
+  --listen 100.64.0.3:7654 --advertise-addr 100.64.0.3:7654
+
+# 기기 B의 두 번째 터미널에서 위 링크와 비어 있는 폴더 사용
 tide join 'tide://invite/...' ~/Docs
 tide status
 ```
@@ -83,8 +85,12 @@ tide serve [--config F] [--data-dir D] [--listen ADDR] [--api-listen ADDR|none]
            [--api-token T] [--no-watch] [--no-tailscale] [--sync-tick-ms N] [--chunk-size N]
 tide status                              전체 상태(폴더·피어·전송·발견·이벤트·통계)
 tide identity                            기기 id/이름/주소
-tide folder list|add <path>|rm|rescan <id> [--allow-mass-delete]|confirm-deletes <id>
-tide folder files <id>|exclude <id> p1,p2|subpaths <id> a,b
+tide folder list | add <path> [--name N] | rm <id>
+tide folder rescan <id> [--allow-mass-delete]
+tide folder confirm-deletes <id> [--revision <revision>]
+tide folder files <id> [--tombstones] [--limit N [--after <path>]]
+tide folder gc <id> [--apply]
+tide folder exclude <id> p1,p2 | subpaths <id> a,b
 tide invite <folder> [--read-only] [--expires SEC] [--multi-use]
 tide join <tide://invite/...> <local path> [--name N] [--preserve-existing]
 tide peer list|add <host:port>|rm <device_id>
@@ -96,19 +102,21 @@ tide requests list|approve <folder> <req>|reject <folder> <req>
 tide discovery                           Tailscale/수동 피어 발견 상태
 ```
 
-모든 명령에 `--json`을 붙이면 JSON 원문을 출력한다. `<folder>` 인자에는 폴더 id(앞부분 가능) 또는 이름을 쓸 수 있다.
+조회·관리 명령에 `--json`을 붙이면 구조화된 JSON을 출력한다. 폴더는 전체 ID, 유일한 ID 앞부분 또는 유일한 이름으로 지정한다. 이름이 겹치면 `tide folder list`에서 ID를 확인한다.
 
 ### REST API 요약
 
-`/api` 아래에 노출되며 CLI·웹 대시보드가 쓰는 것과 같다. 쓰기는 비밀번호급 취급 대상(초대 링크)을 제외하면 제한 없다.
+CLI와 대시보드는 같은 API를 사용한다. `api_token`을 설정했다면 요청에 `Authorization: Bearer <token>`을 넣는다.
 
 ```
 GET  /api/status                 기기·폴더·피어·전송·발견·최근 이벤트·통계
 GET  /api/identity
 GET  /api/folders                POST /api/folders {path,name}
 GET  /api/folders/:id            DELETE /api/folders/:id
-GET  /api/folders/:id/files      POST /api/folders/:id/rescan {allow_mass_delete?}
-POST /api/folders/:id/confirm-deletes                 ← 보류된 대량 삭제 확인·전파
+GET  /api/folders/:id/files?limit=50&after=...&deleted=false
+POST /api/folders/:id/rescan {allow_mass_delete?}
+POST /api/folders/:id/confirm-deletes {revision?}
+POST /api/folders/:id/gc {apply?}
 PUT  /api/folders/:id/options    {selected_subpaths?, excludes?}
 GET  /api/folders/:id/history?path=…     POST /api/folders/:id/restore {path,version_id}
 POST /api/folders/:id/invite {read_only?,expires_in_secs?,one_time?}   ← 전체 링크는 이 응답에서 1회만
@@ -120,29 +128,33 @@ GET  /api/events?since=&limit=   GET /api/trash   POST /api/trash/:id/restore
 GET  /api/discovery              GET /api/partials/:id
 ```
 
+파일 목록을 나눠 읽으려면 `limit`에 1~1000을 지정하고 응답의 `next_after` 경로를 URL 인코딩해 다음 요청의 `after`로 넘긴다. `deleted=false`는 활성 파일, `true`는 삭제 기록만 반환한다. 필터를 생략하면 `files`와 `tombstones`를 함께 조회하고, `limit`을 생략하면 기존처럼 전체를 반환한다. 대시보드는 50개씩 조회하며 파일별 이력과 복원을 제공한다.
+
 ---
 
-## 4. 기능 목록 (1차 MVP)
+## 4. 기능 목록
 
 | # | 기능 | 구현 내용 |
 |---|---|---|
 | F1 | 폴더 동기화 | 양방향, 재시작 후 SQLite 인덱스·청크 저장소·manifest로 이어서 동기화 |
-| F2 | 변경 저널 | `notify` 감시(200ms 디바운스) → 재스캔, 시작 시 재스캔 복구, `journal` 테이블에 변경 기록 |
+| F2 | 변경 저널 | `notify` 이벤트를 200ms 동안 모아 변경 경로를 검사하고, 시작·삭제·디렉터리 변경 시 전체를 재검사한다. 변경은 `journal`에 기록한다. |
 | F3 | 파일 인덱스 | SQLite WAL: 경로·파일 해시·크기·mtime·버전·기기 id·동기화 기준 해시 |
 | F4 | 초대 링크 | `tide://invite/<base64url(json)>`에 폴더 id·폴더 키·주소·읽기전용 여부·invite id·토큰·만료·1회용 포함, ed25519 서명. 기본 1회용·24h, 폐기(revoke) API |
 | F5 | 세션 암호화 | 기기 ed25519 키(`identity.key`, 0600), 자체 서명 ed25519 X.509 인증서로 rustls mTLS, Hello/HelloAck 논스 서명으로 TLS 키=기기 id 바인딩, 청크는 ChaCha20-Poly1305 폴더 키로 암호화 |
 | F6 | Tailscale 발견 | `tailscale status --json`의 `Peer`/`TailscaleIPs`(online·IPv4 우선) + 수동 피어 주소 + 초대 링크의 초대자 주소 |
 | F7 | 웹·CLI 관리 | REST API 전 기능 + 내장 대시보드(폴더/피어/전송 진행률/요청/휴지통/이벤트/히스토리) + CLI |
-| F8 | 충돌 처리 | 동시 수정 시 양쪽 버전을 `(version, device_id)`로 결정적 우선순위 결정, 패배 쪽이 `파일명 (충돌 - 기기명).확장자`로 보존(양 기기에 전파), `conflict` 이력·이벤트 기록 |
+| F8 | 충돌 처리 | 동시 수정 시 양쪽 버전을 `(version, device_id, file_hash)`로 결정적 우선순위 결정, 패배 쪽이 `파일명 (충돌 - 기기명).확장자`로 보존(양 기기에 전파), `conflict` 이력·이벤트 기록 |
 | F9 | 히스토리 | 파일 변경마다 이전 버전 기록(경로당 기본 10개), 청크 저장소에서 복원. 원격 삭제는 30일 휴지통 경유 후 복원 |
 | F10 | 선택 동기화 | `.tideignore`(gitignore 문법), 기기별 제외 패턴, 하위 경로 선택(`selected_subpaths`) — 제외 경로는 내려받지도 올리지도 않음 |
-| F11 | 읽기전용 공유 | 읽기전용 폴더는 로컬 변경 시 `write_requests`를 만들고 소유자에게 승인 요청, 소유자가 승인하면 ACL이 읽기/쓰기로 바뀌고 그때 변경이 전파됨 |
+| F11 | 읽기 전용 공유 | 오프라인 쓰기 요청과 승인·거절 결과를 저장하고 재연결 때 전송한다. 승인하면 해당 기기의 폴더 전체가 쓰기 가능해지며 다른 대기 요청도 승인 처리된다. |
 | F12 | 초기 합류 보호 | 비어 있지 않은 로컬 폴더로 합류하면 기본 **거부**(`join_refused` 이벤트·오류). `--preserve-existing`(API `preserve_existing: true`)이면 기존 로컬 파일을 `(충돌 - 기기명)` 사본으로 남기고 합류(`join_preserved_existing` 이벤트) — 양쪽 파일 모두 보존 |
 | F13 | 대량 삭제 가드 | 한 스캔에서 삭제로 판정된 파일이 절대 개수(기본 20) 초과 **또는** 색인 활성 파일 대비 비율(기본 25%, 삭제 2개 이상부터) 초과면 삭제 전파를 보류. 폴더 상태(`pending_mass_delete`)·이벤트(`mass_delete_held`)로 노출하고, `tide folder rescan <id> --allow-mass-delete` / `tide folder confirm-deletes <id>` / `POST /api/folders/:id/confirm-deletes`로 확인해야 반영. 이동·이름변경(같은 해시가 새 경로로 추가된 경우)은 해시 기반으로 정상 처리되고 가드에 계산되지 않음 |
 | F14 | 기본 제외 목록 | NAS 시스템 메타데이터·OS 불필요 파일·오피스 임시 파일을 내장 기본으로 제외. `.tideignore`의 `!` 규칙(예: `!@eaDir/`)으로 해제 가능 |
 | F15 | 병렬 청크 수신 | 한 파일의 빠진 청크를 연결된 여러 피어에서 동시에 당겨온다. 청크별 해시 검증·청크 단위 이어받기 유지. 응답 실패·중단·느린 피어는 이 다운로드에서 제외하고 남은 피어로 계속한다. 동시 피어는 `transfers[].parallel_peers`로 노출 |
+| F16 | 증분 전송 | 연결별로 폴더마다 마지막으로 보낸 변경 순번을 기억하고 이후 변경된 경로만 전송한다. |
+| F17 | 청크 정리 | 현재 파일과 이력·휴지통·미완료 전송을 보호하며 정리할 수 있는 용량을 먼저 보여 준다. |
 
-2차(이번에 구현하지 않음): 속도 제한·시간대 스케줄, 웹훅/알림, 파일 잠금, 모바일 사진 백업(native 클라이언트), 휴지통 기간 설정, 감시 폴더 통계, CLI 패키지 배포·자동 업데이트, 패스프레이즈 파생 키(기밀 폴더) 등.
+속도 제한과 시간대별 동기화, 웹훅, 파일 잠금, 모바일 전용 앱, 자동 업데이트는 아직 제공하지 않는다.
 
 ### 4.1 기본 제외 목록 (F14)
 
@@ -165,6 +177,8 @@ desktop.ini       ~$*               .Spotlight-V100   .fseventsd
 - `.tideignore`는 데이터가 아닌 설정 파일로 보고 보존 대상에서 제외한다(그대로 둠). 기본 제외 목록에 해당하는 파일(예: `.DS_Store`)은 애초에 합류 거부 조건에 세지 않고 건드리지 않는다.
 - 보존 합류가 초대 거부(사용됨·폐기 등)로 실패하면 rename을 원래대로 되돌린다(`join_preserve_rolled_back` 이벤트).
 
+- 초대한 기기가 오프라인이면 `tide status`에 합류 대기가 표시된다. 초대 정보는 기기 키로 암호화해 보관하고 데몬 재시작 뒤에도 만료 전까지 연결을 재시도한다. 취소할 때는 `tide folder rm <id>`로 등록을 해제한다. 로컬 파일은 유지된다.
+
 ### 4.3 대량 삭제 가드 — A2 (F13)
 
 마운트 해제·권한 상실로 폴더가 비어 보일 때 대량 삭제가 피어로 퍼지는 것을 막는다.
@@ -174,9 +188,10 @@ desktop.ini       ~$*               .Spotlight-V100   .fseventsd
   - (b) `mass_delete_max_ratio_percent`(기본 **25%**) **초과** — `D ≥ mass_delete_ratio_min_files`(기본 **2**)일 때만 비율 규칙 적용
   이면 삭제(톰스톤)를 만들지 않고 **보류**한다.
 - 보류 상태는 `GET /api/status`·`GET /api/folders/:id`의 폴더 항목 `pending_mass_delete`(`count`, `indexed_files`, `ratio_percent`, `reason`, `sample_paths`…)와 이벤트 `mass_delete_held`로 노출된다. CLI `tide status`·`tide folder rescan`에도 표시된다.
-- **확인 방법**(택1): `tide folder rescan <id> --allow-mass-delete` · `tide folder confirm-deletes <id>` · `POST /api/folders/:id/rescan {"allow_mass_delete": true}` · `POST /api/folders/:id/confirm-deletes` · 대시보드 폴더 카드의 “삭제 확인·전파” 버튼. 확인 시 `mass_delete_confirmed` 이벤트와 함께 톰스톤이 전파된다.
-- 보류 중에 파일이 다시 보이거나 삭제 후보가 임계치 이하로 줄면 보류가 자동 해제된다(`mass_delete_cleared` 이벤트).
-- 이동·이름변경: 같은 스캔에서 삭제된 경로의 해시가 새로 추가된 경로의 해시와 같으면 삭제가 아닌 이동으로 보고 정상 전파한다(가드 계산 제외).
+- 대시보드 또는 `tide status --json`에서 보류 경로와 `revision`을 확인한 뒤 `tide folder confirm-deletes <id> --revision <revision>`으로 승인한다. API는 `POST /api/folders/:id/confirm-deletes`에 `{"revision":"…"}`을 보낸다. 경로·버전·해시 중 하나라도 달라지면 새 목록을 다시 확인해야 한다. 구형 클라이언트가 값을 생략해도 서버에 저장된 보류 목록과 현재 목록이 일치해야 전파된다.
+- 파일이 일부만 돌아와 임계치 아래로 내려가도 보류를 유지한다. 후보가 전부 사라지면 자동 해제한다. 디렉터리를 끝까지 읽지 못한 스캔은 색인을 갱신하지 않는다.
+- `tide folder rescan <id> --allow-mass-delete`와 API의 `{"allow_mass_delete":true}`는 **해당 스캔에서 발견된 모든 삭제**를 곧바로 전파한다. 이전 목록을 확인하는 용도로는 `confirm-deletes`를 쓴다.
+- 이동·이름 변경은 같은 스캔에서 추가된 파일과 해시가 일치하는 경로를 일대일로 짝지어 보류 대상에서 뺀다.
 - 임계치 설정은 `config.json`의 `mass_delete_max_files`, `mass_delete_max_ratio_percent`, `mass_delete_ratio_min_files`(0이면 해당 규칙 비활성).
 
 ### 4.4 병렬 청크 수신 — P1 (F15)
@@ -184,11 +199,22 @@ desktop.ini       ~$*               .Spotlight-V100   .fseventsd
 - 한 파일의 청크를 연결된 여러 피어 세션에서 동시에 당겨온다. 각 피어 세션의 writer·reader로 직접 요청·응답을 주고받아(세션 메인 루프가 다른 작업으로 바쁘더라도 응답) 서로 다른 피어의 청크를 병렬로 받는다.
 - 설정(`config.json`, 기본값): `swarm_max_peers` **4** (동시 피어 수), `swarm_chunks_per_peer` **4** (피어당 동시 청크), `swarm_max_inflight` **16** (전체 동시 요청 상한), `swarm_chunk_timeout_ms` **5000** (한 청크 요청 타임아웃 — 넘으면 느린 피어로 보고 이 다운로드에서 제외).
 - **셋 중 하나라도 0 또는 1이면 기존 순차 다운로드 경로**를 그대로 쓴다(회귀 없음).
-- 청크마다 기존과 똑같이 ChaCha20-Poly1305 복호화 + BLAKE3 해시 검증을 통과해야 저장한다. 이미 저장소에 있는 청크는 요청하지 않는다(청크 단위 이어받기 유지).
+- 청크마다 기존과 똑같이 ChaCha20-Poly1305 복호화 + BLAKE3 해시 검증을 통과해야 저장한다. 저장된 청크도 복호화와 해시 검증을 통과한 경우에만 재사용한다. 손상된 청크는 다시 받는다.
 - 응답 실패·타임아웃·연결 끊김·검증 실패(손상 청크)를 낸 피어는 그 파일 다운로드에서 제외하고, 할당됐던 청크는 다른 피어로 다시 요청한다. 피어가 해당 청크를 갖고 있지 않다고 답하면 그 청크만 다른 피어로 재시도한다. 남은 피어가 하나도 없을 때만 다운로드가 실패한다.
-- 다운로드 내내 폴더 스캔 잠금(`lock_scan`)을 잡는 기존 구조는 그대로다(성능 개선은 범위 밖).
+- 서로 다른 작은 파일(256 KiB 이하)은 피어당 동시 요청 한도 안에서 함께 요청한다. 수신 측은 최대 32개 항목을 적용할 때마다 폴더 잠금을 반납한다. 큰 파일 하나가 전송되는 동안에는 같은 폴더의 스캔이 기다릴 수 있다.
 - 진행 중인 다운로드의 현재 병렬 피어 수는 `GET /api/status`의 `transfers[].parallel_peers`와 대시보드 전송 카드에 표시된다. 피어 제외는 이벤트 `swarm_peer_dropped`로 남는다.
-- **성능·대역폭·CPU 수치는 측정하지 않았다.**
+- [검증 기록](docs/VALIDATION.md)에 루프백 실측과 지연을 추가한 비교 결과가 있다.
+
+### 4.5 변경 전송과 디스크 관리
+
+최초 연결과 재연결 때는 512개씩 나눠 색인을 보낸다. 연결이 유지되는 동안에는 바뀐 경로만 전송한다. 하위 경로 선택이나 제외 규칙을 바꾼 경우 해당 폴더 색인을 다시 요청한다. `GET /api/status`의 `stats`에서 전송한 경로 수와 묶음 수(`index_entries_sent`, `index_batches_sent`), 검사한 파일 수(`files_examined`), 전체·증분 스캔 횟수(`full_scans`, `incremental_scans`) 누계를 확인할 수 있다.
+
+```sh
+tide folder gc Docs             # 정리할 수 있는 청크 수와 바이트 확인
+tide folder gc Docs --apply     # 현재 참조 관계를 다시 검사한 뒤 정리
+```
+
+대시보드의 청크 정리도 미리보기 후 확인을 거친다. 현재 파일·이력·휴지통·미완료 전송이 참조하지 않고 마지막으로 기록한 지 24시간 이상 된 청크만 정리한다. 참조 정보를 읽을 수 없으면 삭제를 시작하지 않는다. `config.json`에서 `gc_interval_hours`는 기본값이 0이다. 양의 정수로 설정하고 데몬을 재시작하면 시작 직후 한 번 실행하고 지정한 시간 간격으로 반복한다.
 
 ---
 
@@ -205,7 +231,7 @@ desktop.ini       ~$*               .Spotlight-V100   .fseventsd
 - **패스프레이즈 파생 키(기밀 폴더)**: 이번 범위에서 **만들지 않는다**. 링크에 키를 싣지 않고 패스프레이즈(argon2 등)에서 폴더 키를 파생하는 방식은 2차 로드맵.
 - **삭제**: 원격 삭제는 즉시 지우지 않고 `~/.tide/trash/`로 이동 후 30일 보관(기본)하며 API/CLI로 복원할 수 있다. 로컬 삭제도 이전 버전을 히스토리에 남긴다.
 - **경로 안전**: 원격 경로는 상대 경로만 허용(`..`·절대 경로·백슬래시·`.tide`·`.sync`·임시 파일명 거부), 폴더 밖으로 나가는 심볼릭 링크 통과/덮어쓰기 거부. 폴더 안의 심볼릭 링크·특수 파일은 색인하지 않는다.
-- **비밀 키**: `identity.key`, `priority` 등 어떤 키도 저장소에 커밋하지 않는다. 테스트는 임시 디렉터리와 랜덤 키만 쓴다.
+- **비밀 키**: `identity.key`, `tide.db`, 토큰을 포함한 `config.json`은 저장소에 커밋하지 않는다. 테스트는 임시 디렉터리와 랜덤 키만 쓴다.
 
 ---
 
@@ -228,7 +254,7 @@ desktop.ini       ~$*               .Spotlight-V100   .fseventsd
 
 **1순위: 시놀로지 DS920+ → 2순위: 모바일은 tailnet 웹/CLI 임시 → native 모바일 클라이언트는 2차.**
 
-이 저장소 작업에서는 실제 NAS 접속·설치·측정을 하지 않았다. 아래는 절차와 전제만 적는다.
+아래 절차는 실제 NAS를 연결해 검증할 때 사용한다. Linux에서 완료한 시험과 한계는 [검증 기록](docs/VALIDATION.md)에 있다.
 
 ### 7.1 시놀로지 DS920+ (우선 검증 대상)
 
@@ -239,31 +265,41 @@ desktop.ini       ~$*               .Spotlight-V100   .fseventsd
 - 방화벽에서 tailnet 대역(`100.64.0.0/10`)의 7654(피어)·8787(관리 API)만 허용. 공인 포트 개방 금지
 - 같은 폴더를 Resilio가 쓰고 있지 않을 것(§6)
 
-방법 A — Docker (저장소의 `Dockerfile` 사용):
+#### 방법 A · Docker
+
+BuildKit을 지원하는 Docker로 빌드한다. 컨테이너는 일반 사용자 `tide`로 실행된다. 호스트에서 마운트할 두 디렉터리에 이 UID/GID가 읽고 쓸 권한이 있는지 확인한다. `docker run --rm --entrypoint id tide:0.1.0`으로 확인할 수 있다. 이번에 빌드한 이미지의 UID와 GID는 모두 999다.
+
 ```sh
 # 빌드는 리눅스 x86_64 + Docker가 있는 곳에서 (NAS에서 바로 빌드해도 됨)
 docker build -t tide:0.1.0 .
-# NAS(Container Manager 터미널)에서 — tailnet 주소는 `tailscale ip -4`로 확인
+# 이미지를 전달받았다면 위 빌드 대신 docker load -i tide-0.1.0-docker-linux-amd64.tar.gz
+
+# NAS에서 실행하기 전에 DSM_USER와 TIDE_API_TOKEN을 환경 변수로 설정한다.
+NAS_IP="$(tailscale ip -4)"
 docker run -d --name tide --restart unless-stopped --network host \
-  -e TIDE_DATA_DIR=/data \
+  -e TIDE_DATA_DIR=/data -e TIDE_API_TOKEN \
   -v /volume1/docker/tide-data:/data \
-  -v /volume1/homes/<user>/Docs:/folders/Docs \
+  -v "/volume1/homes/${DSM_USER:?}/Docs:/folders/Docs" \
   tide:0.1.0 serve --data-dir /data --device-name ds920 \
-    --listen 100.x.y.z:7654 --advertise-addr 100.x.y.z:7654 \
-    --api-listen 100.x.y.z:8787 --api-token '<긴 랜덤 토큰>'
+    --listen "$NAS_IP:7654" --advertise-addr "$NAS_IP:7654" \
+    --api-listen "$NAS_IP:8787"
 ```
-- `--network host`가 필요하다(tailnet IP 바인드). API를 `100.x`로 여는 경우 `--api-token`이 필수다.
+- 사내 프록시의 CA가 필요한 빌드 환경은 `docker build --secret id=cargo_ca,src=/etc/ssl/certs/ca-certificates.crt -t tide:0.1.0 .`처럼 신뢰하는 CA 묶음을 빌드에만 전달할 수 있다.
+- 예시는 `--network host`를 사용해 NAS의 tailnet IP에 바인드한다. `NAS_IP`가 실제로 할당된 주소인지 확인한다. 루프백 외부에 API를 열려면 `TIDE_API_TOKEN`이나 `--api-token`이 필요하다. 컨테이너 안에서는 호스트의 Tailscale CLI를 사용할 수 없으므로 광고 주소를 명시했다.
 - 폴더 추가·초대는 데스크톱에서 API/CLI로: `tide --api http://100.x.y.z:8787 --api-token … folder add /folders/Docs --name Docs`
 - 대시보드: `http://100.x.y.z:8787/?token=<토큰>`
 
-방법 B — 정적 바이너리(musl 권장):
+#### 방법 B · Linux x86_64 정적 바이너리
+
 ```sh
 rustup target add x86_64-unknown-linux-musl
-# 링커는 musl-gcc 또는 zig cc 등으로 지정 (예: 링커 래퍼를 .cargo/config.toml 또는 CARGO_TARGET_…_LINKER로)
-cargo build --release --target x86_64-unknown-linux-musl -p tide-cli
+# musl-gcc가 설치된 빌드 환경
+export CC_x86_64_unknown_linux_musl=musl-gcc
+cargo build --locked --release --target x86_64-unknown-linux-musl -p tide-cli
 # target/x86_64-unknown-linux-musl/release/tide 를 NAS의 /volume1/docker/tide/bin/tide 로 복사 후 실행권한 부여
 ```
-- 실행: `tide serve --data-dir /volume1/docker/tide-data --listen 100.x.y.z:7654 --advertise-addr 100.x.y.z:7654 --api-listen 100.x.y.z:8787 --api-token '<토큰>'`
+- `musl-gcc`가 없는 환경에서 Zig를 사용한 빌드와 시험 절차는 [검증 기록](docs/VALIDATION.md)에 있다. 미리 빌드한 압축 파일을 받았다면 압축을 풀고 `./tide --version`으로 실행을 확인한다.
+- NAS 셸에서 `tide serve --data-dir /volume1/docker/tide-data --listen 100.x.y.z:7654 --advertise-addr 100.x.y.z:7654`처럼 실행한다. 예시 IP를 실제 NAS의 tailnet 주소로 바꾼다.
 - 부팅 시 자동 시작은 DSM 작업 스케줄러(부팅 트리거) 또는 `nohup`/systemd 대체 스크립트로. DSM 7 glibc 차이를 피하려면 musl 정적 빌드를 권장한다.
 
 확인 체크리스트(아직 실측 전 — 이 순서로 진행):
@@ -282,39 +318,26 @@ cargo build --release --target x86_64-unknown-linux-musl -p tide-cli
 
 ---
 
-## 8. 테스트
+## 8. 테스트와 성능 검증
 
 ```sh
-cargo test --workspace
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo build --workspace --release --locked
+python3 scripts/bench_sync.py --files 1000 --edits 5
+python3 scripts/check_recovery.py --mib 256
 ```
 
-- 단위 테스트: `tide-core`(34), `tide-net`(8), `tide-node`(13 — 판단 로직·병렬 수신 스케줄러 목 테스트 포함), `tide-api`(1)
-- 통합 테스트(`crates/tide-node/tests/sync_integration.rs`) — 실제 TCP + TLS 세션을 루프백에서 맺는 노드들:
-  1. 생성→전파, 양방향 생성, 수정 전파, 삭제 전파(휴지통 경유)와 휴지통 복원, **재시작 후 재개·따라잡기**
-  2. **충돌**: 연결이 끊긴 동안 양쪽 동시 수정 → 결정적 승자 + 양쪽에 `(충돌 - 기기명)` 사본 + 양쪽 이력에 `conflict` 기록
-  3. **초대 링크**: 만료 거부, 1회용(두 번째 사용 거부), 폐기 거부, **읽기전용 + 쓰기 승인/거부**
-  4. **히스토리 복원**(수정 2회 뒤 이전 버전 복원이 다시 전파), **선택 동기화**(`.tideignore`, 기기별 제외, 하위 경로 선택)
-  5. **청크 이어받기**: 일부 청크를 미리 채워 둔 상태에서 나머지만 요청해 파일이 완성됨(서버가 내보낸 청크 수로 확인)
-  6. **Resilio 폴더 채택 + 마스킹**: `.sync/` 제외와 `IgnoreList`→`.tideignore` 1회 가져오기, `*.Conflict` 보존·동기화, 이벤트·상태·초대 목록에 링크·토큰·폴더 키 비노출
-  7. **초기 합류 보호(A1)**: 비어 있지 않은 폴더로 기본 합류 거부(`join_refused`)·파일 무변경 / `preserve_existing` 시 기존 파일이 `(충돌 - 기기명)` 사본으로 양쪽에 보존되고 소유자 파일은 원래 경로 유지
-  8. **대량 삭제 가드(A2)**: 비율 초과·절대 개수 초과 시 전파 보류·상태 API `pending_mass_delete`·이벤트, `allow_mass_delete`/`confirm_mass_delete` 후 전파, 일괄 이름변경은 가드 미발동, 파일 복귀 시 보류 해제
-  9. **기본 제외 목록(A3)**: `@eaDir`·`#recycle`·`#snapshot`·`.DS_Store`·`Thumbs.db`·`desktop.ini`·`~$*` 등이 색인·동기화되지 않음(단위 테스트에서 `.tideignore` `!@eaDir/` 해제도 확인)
-  10. **병렬 청크 수신(P1)**: 2피어에서 빠진 청크가 나뉘어 받아지고(양쪽 `chunks_served > 0`, 합계 = 빠진 청크 수) 일부를 미리 채운 경우 나머지만 요청(이어받기) / 손상 청크를 준 피어를 제외하고 다른 피어로 완료 + `swarm_peer_dropped` 이벤트 / `swarm_*` 0·1 설정 시 순차 경로 동작
-- API 통합 테스트(`crates/tide-api/tests/api_smoke.rs`): 인증(401/200), 폴더·초대·합류·동기화·이벤트·폐기·404 오류를 REST만으로 수행
-- CI: `.github/workflows/ci.yml` — `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test --workspace --locked` (ubuntu-latest)
+실제 TCP·TLS 세션을 쓰는 [동기화 테스트](crates/tide-node/tests/sync_integration.rs)는 동시 수정, 재연결, 초대·승인, 손상 청크, 전송 중단과 재개를 검증한다. [파일 시스템 테스트](crates/tide-node/tests/indexing.rs)는 마운트 복구, 삭제 보류, DB 오류, 복원과 청크 정리를 다룬다. [API 테스트](crates/tide-api/tests/api_smoke.rs)와 [CLI 테스트](crates/tide-cli/tests/cli.rs)는 관리 경로를 검증한다. 큰 폴더와 강제 종료 시험의 준비 사항 및 결과는 [검증 기록](docs/VALIDATION.md)에 있다.
 
 ---
 
-## 9. 알려진 한계 (MVP)
+## 9. 알려진 한계
 
-- 청크 암호화 nonce가 평문 해시 유래(§5) — 같은 폴더 키에서 동일 청크=동일 암호문.
-- 패스프레이즈 파생 키(기밀 폴더) 없음 — 2차.
-- 파일·경로 메타데이터(파일명·크기)는 로컬 DB에 평문, 전송 구간만 TLS로 보호.
-- 동기화는 피어 세션마다 tick(기본 500ms)마다 폴더의 **전체 Entry 목록**을 교환하는 방식(델타 아님). 큰 폴더에서는 트래픽이 커질 수 있다.
-- 청크 수신은 기본으로 여러 피어에서 병렬이고 피어당 여러 청크를 동시에 요청한다(`swarm_*` 설정, 셋 중 하나라도 0/1이면 기존 순차 경로). 다운로드 내내 폴더 스캔 잠금(`lock_scan`)을 잡는 구조는 그대로이며, **성능·대역폭·CPU 수치는 측정하지 않았다**.
-- 오래된 버전·휴지통이 참조하지 않는 청크의 가비지 컬렉션이 없다(디스크 사용량 증가).
-- 대량 삭제 가드의 비율 규칙은 삭제 2개 이상부터 적용한다(단일 파일 삭제는 보류하지 않음). 초기 합류 보호에서 `.tideignore`는 설정 파일로 보고 `--preserve-existing`의 보존 rename 대상에서 제외한다.
-- 초대를 받았는데 초대한 피어가 오프라인이면 폴더 행은 만들고 재시도하지만, 그 사이 프로세스가 재시작되면 대기 중인 claim은 메모리에만 있어 다시 `join`해야 할 수 있다.
-- 웹 대시보드는 폴링 기반(2초)이고 파일 선택 동기화 UI(placeholder)는 없다.
-- 심볼릭 링크·특수 파일은 동기화하지 않는다.
-- 실제 NAS·모바일에서의 동작과 속도·부하는 아직 검증·측정하지 않았다.
+- 최초 연결과 재연결 때는 색인 전체를 다시 읽는다. 구형 피어는 연결 중에도 기존 방식으로 색인 전체를 전송할 수 있다.
+- 전송·복원·정리 도중 같은 폴더의 다른 작업이 기다릴 수 있다. 청크 정리는 DB의 매니페스트·이벤트·저널이나 등록 해제한 폴더의 저장 디렉터리를 삭제하지 않는다.
+- 대량 삭제 가드는 기본적으로 파일 하나의 삭제를 보류하지 않는다. 정상적으로 전파된 삭제나 충돌에 대비해 별도 백업을 유지한다. 프로세스 강제 종료 시험은 전원 장애나 디스크 손상 시험과 구분한다.
+- 폴더 키와 파일 메타데이터는 로컬 DB에 저장된다. 청크 암호화의 중복 노출 특성과 키 관리에 대해서는 §5를 참고한다.
+- 심볼릭 링크·특수 파일, 파일별 자리 표시자, 네이티브 모바일 앱은 지원하지 않는다. 대시보드는 폴링 방식이다.
+- 실제 DS920+, 모바일 기기, Tailscale 네트워크의 장기 동작과 성능은 아직 검증하지 않았다.

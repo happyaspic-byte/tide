@@ -160,20 +160,38 @@ enum FolderCmd {
     },
     /// 폴더 제거 (로컬 파일은 유지)
     Rm { id: String },
+    /// 미참조 청크 정리 예상량 조회 (기본은 미리보기)
+    Gc {
+        id: String,
+        /// 24시간 이상 지난 미참조 청크를 실제 삭제
+        #[arg(long)]
+        apply: bool,
+    },
     /// 다시 스캔
     Rescan {
         id: String,
-        /// 대량 삭제 가드로 보류된 삭제를 확인하고 전파
+        /// 현재 스캔에서 발견한 모든 삭제를 미리보기 없이 전파
         #[arg(long)]
         allow_mass_delete: bool,
     },
-    /// 보류 중인 대량 삭제를 확인·전파 (rescan --allow-mass-delete 와 같음)
-    ConfirmDeletes { id: String },
+    /// 보류 중인 대량 삭제를 다시 검사한 뒤 전파
+    ConfirmDeletes {
+        id: String,
+        /// status에 표시된 삭제 목록의 revision과 일치할 때만 승인
+        #[arg(long)]
+        revision: Option<String>,
+    },
     /// 색인된 파일 목록
     Files {
         id: String,
         #[arg(long)]
         tombstones: bool,
+        /// 한 번에 조회할 개수 (1~1000)
+        #[arg(long)]
+        limit: Option<usize>,
+        /// 이전 페이지의 마지막 경로부터 이어서 조회
+        #[arg(long, requires = "limit")]
+        after: Option<String>,
     },
     /// 이 기기 제외 패턴 설정 (쉼표로 구분, 없으면 제거)
     Exclude { id: String, patterns: String },
@@ -291,10 +309,12 @@ async fn serve(args: ServeArgs) -> Result<()> {
     }
     config.validate().map_err(|e| anyhow!("{e}"))?;
 
-    // Persist config (tokens only written when the file is new).
+    // The container runtime can send SIGTERM as soon as the daemon is ready.
+    #[cfg(unix)]
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+
+    // Persist only after obtaining the exclusive data lock and binding the listeners.
     let cfg_exists = NodeConfig::config_path(&config.data_dir).exists();
-    std::fs::create_dir_all(&config.data_dir)?;
-    config.save().context("config.json 저장 실패")?;
 
     let api_listen = config.api_listen.clone();
     let api_token = config.api_token.clone();
@@ -313,6 +333,11 @@ async fn serve(args: ServeArgs) -> Result<()> {
         *handle.api_task.lock().unwrap() = Some(server.task);
     }
 
+    handle
+        .node
+        .config()
+        .save()
+        .context("config.json 저장 실패")?;
     println!("tide v{}", tide_core::VERSION);
     println!(
         "  기기      : {} ({})",
@@ -339,6 +364,12 @@ async fn serve(args: ServeArgs) -> Result<()> {
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {},
         _ = wait_for_shutdown(&handle.node) => {},
+        _ = async {
+            #[cfg(unix)]
+            term.recv().await;
+            #[cfg(not(unix))]
+            std::future::pending::<()>().await;
+        } => {},
     }
     handle.stop().await;
     println!("tide 종료됨");
@@ -356,27 +387,43 @@ async fn wait_for_shutdown(node: &tide_node::Node) {
 
 fn resolve_folder(api: &str, token: Option<&str>, arg: &str) -> Result<String> {
     let st = http::request(api, token, "GET", "/status", None)?;
-    let folders = st
-        .get("folders")
-        .and_then(|f| f.as_array())
-        .cloned()
-        .unwrap_or_default();
-    for f in &folders {
-        let id = f.get("id").and_then(|v| v.as_str()).unwrap_or("");
-        let name = f.get("name").and_then(|v| v.as_str()).unwrap_or("");
-        if id == arg || name == arg {
-            return Ok(id.to_string());
-        }
+    let folders = st["folders"]
+        .as_array()
+        .context("폴더 목록을 읽을 수 없습니다")?;
+    if arg.is_empty() {
+        bail!("폴더 이름이나 ID를 입력하세요");
     }
-    if folders.iter().any(|f| {
-        f.get("id")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .starts_with(arg)
-    }) {
-        return Ok(arg.to_string());
+    if folders.iter().any(|f| f["id"] == arg) {
+        return Ok(arg.to_owned());
     }
-    bail!("폴더를 찾을 수 없습니다: {arg} (tide folder list 로 확인)")
+    // Never send an ambiguous prefix or name to a state-changing endpoint.
+    let matched_name = folders.iter().any(|f| f["name"] == arg);
+    let mut ids = folders.iter().filter_map(|f| {
+        let id = f["id"].as_str()?;
+        let matches = if matched_name {
+            f["name"] == arg
+        } else {
+            id.starts_with(arg)
+        };
+        matches.then_some(id)
+    });
+    match (ids.next(), ids.next()) {
+        (Some(id), None) => Ok(id.to_owned()),
+        (Some(_), Some(_)) => bail!("여러 폴더가 일치합니다. 전체 폴더 ID를 지정하세요: {arg}"),
+        _ => bail!("폴더를 찾을 수 없습니다: {arg} (tide folder list 로 확인)"),
+    }
+}
+
+fn encode_query(value: &str) -> String {
+    value
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
 }
 
 fn split_csv(s: &str) -> Vec<String> {
@@ -392,10 +439,21 @@ async fn client_command(
     cmd: Cmd,
     json_mode: bool,
 ) -> Result<Value> {
+    // One final API response per command. Helpers such as resolve_folder
+    // still perform their own lookups before this call.
+    macro_rules! response {
+        ($method:expr, $path:expr, $body:expr $(,)?) => {{
+            let value = http::request(api, token, $method, $path, $body)?;
+            if json_mode {
+                return Ok(value);
+            }
+            value
+        }};
+    }
     match cmd {
         Cmd::Serve(_) => unreachable!("serve handled separately"),
         Cmd::Status => {
-            let st = http::request(api, token, "GET", "/status", None)?;
+            let st = response!("GET", "/status", None);
             let mut lines = Vec::new();
             lines.push(format!(
                 "기기: {} ({}) · v{}",
@@ -422,7 +480,7 @@ async fn client_command(
                 }
                 for f in fs {
                     lines.push(format!(
-                        "  {} [{}] {}{}  파일 {}개 · path {}{}",
+                        "  {} [{}] {}{}{}  파일 {}개 · path {}{}",
                         &f["id"].as_str().unwrap_or("")[..f["id"].as_str().map(|s| s.len().min(12)).unwrap_or(0)],
                         if f["role"] == "owner" {
                             "내 폴더"
@@ -435,12 +493,16 @@ async fn client_command(
                         } else {
                             ""
                         },
+                        if f["pending_join"] == true { " [합류 대기 중]" } else { "" },
                         f["files"].as_u64().unwrap_or(0),
                         f["path"].as_str().unwrap_or(""),
                         match f.get("pending_mass_delete").and_then(|p| p.as_object()) {
                             Some(p) => format!(
-                                "  [⚠ 대량 삭제 보류 {}개 — 확인: tide folder rescan <id> --allow-mass-delete]",
-                                p.get("count").and_then(|c| c.as_u64()).unwrap_or(0)
+                                "  [⚠ 삭제 {}개 보류]\n    대상 예시 {}\n    승인 명령  tide folder confirm-deletes {} --revision {}",
+                                p.get("count").and_then(|c| c.as_u64()).unwrap_or(0),
+                                p.get("sample_paths").and_then(Value::as_array).map(|paths| paths.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")).unwrap_or_default(),
+                                f["id"].as_str().unwrap_or(""),
+                                p.get("revision").and_then(Value::as_str).unwrap_or("")
                             ),
                             None => String::new(),
                         }
@@ -502,6 +564,14 @@ async fn client_command(
                 s["bytes_received"],
                 s["sessions_total"]
             ));
+            lines.push(format!(
+                "색인 전송 {}건 ({}묶음) · 전체 스캔 {}회 · 증분 스캔 {}회 · 파일 확인 {}건",
+                s["index_entries_sent"],
+                s["index_batches_sent"],
+                s["full_scans"],
+                s["incremental_scans"],
+                s["files_examined"]
+            ));
             let evs = st["recent_events"].as_array().cloned().unwrap_or_default();
             if !evs.is_empty() {
                 lines.push(String::new());
@@ -520,7 +590,7 @@ async fn client_command(
         Cmd::Identity => http::request(api, token, "GET", "/identity", None),
         Cmd::Folder { cmd } => match cmd {
             FolderCmd::List => {
-                let st = http::request(api, token, "GET", "/status", None)?;
+                let st = response!("GET", "/folders", None);
                 let fs = st["folders"].as_array().cloned().unwrap_or_default();
                 let mut lines = vec![format!(
                     "{:<18} {:<6} {:<10} {:>6}  {}",
@@ -528,7 +598,7 @@ async fn client_command(
                 )];
                 for f in fs {
                     lines.push(format!(
-                        "{:<18} {:<6} {:<10} {:>6}  {}  {}",
+                        "{:<18} {:<6} {:<10} {:>6}  {}  {}{}",
                         f["id"].as_str().unwrap_or(""),
                         if f["role"] == "owner" {
                             "owner"
@@ -542,19 +612,22 @@ async fn client_command(
                         },
                         f["files"].as_u64().unwrap_or(0),
                         f["name"].as_str().unwrap_or(""),
-                        f["path"].as_str().unwrap_or("")
+                        f["path"].as_str().unwrap_or(""),
+                        if f["pending_join"] == true {
+                            " [합류 대기 중]"
+                        } else {
+                            ""
+                        }
                     ));
                 }
                 Ok(Value::String(lines.join("\n")))
             }
             FolderCmd::Add { path, name } => {
-                let r = http::request(
-                    api,
-                    token,
+                let r = response!(
                     "POST",
                     "/folders",
                     Some(&json!({"path": path, "name": name})),
-                )?;
+                );
                 Ok(Value::String(format!(
                     "폴더 추가됨: {} ({})  id={}",
                     r["name"].as_str().unwrap_or(""),
@@ -564,21 +637,38 @@ async fn client_command(
             }
             FolderCmd::Rm { id } => {
                 let fid = resolve_folder(api, token, &id)?;
-                http::request(api, token, "DELETE", &format!("/folders/{fid}"), None)?;
+                response!("DELETE", &format!("/folders/{fid}"), None);
                 Ok(Value::String(format!("폴더 제거됨: {fid}")))
+            }
+            FolderCmd::Gc { id, apply } => {
+                let fid = resolve_folder(api, token, &id)?;
+                let report = response!(
+                    "POST",
+                    &format!("/folders/{fid}/gc"),
+                    Some(&json!({"apply":apply})),
+                );
+                Ok(Value::String(if apply {
+                    format!(
+                        "청크 {}개 정리 ({}바이트)",
+                        report["removed_chunks"], report["removed_bytes"]
+                    )
+                } else {
+                    format!(
+                        "정리 가능 청크 {}개 ({}바이트) · 실제 정리하려면 --apply 사용",
+                        report["eligible_chunks"], report["eligible_bytes"]
+                    )
+                }))
             }
             FolderCmd::Rescan {
                 id,
                 allow_mass_delete,
             } => {
                 let fid = resolve_folder(api, token, &id)?;
-                let r = http::request(
-                    api,
-                    token,
+                let r = response!(
                     "POST",
                     &format!("/folders/{fid}/rescan"),
                     Some(&json!({"allow_mass_delete": allow_mass_delete})),
-                )?;
+                );
                 let held = r["held_deletions"].as_u64().unwrap_or(0);
                 Ok(Value::String(format!(
                     "다시 스캔: 추가 {} · 변경 {} · 삭제 {} · 그대로 {} · 건너뜀 {}{}",
@@ -588,33 +678,42 @@ async fn client_command(
                     r["unchanged"],
                     r["skipped"],
                     if held > 0 {
-                        format!("\n⚠ 대량 삭제 보류: {held}개 파일 삭제를 전파하지 않았습니다 — 정말 삭제한 것이면 --allow-mass-delete 로 다시 실행하세요")
+                        format!("\n⚠ 대량 삭제 보류: {held}개 파일 삭제를 전파하지 않았습니다 — tide status에서 대상과 승인 명령을 확인하세요")
                     } else {
                         String::new()
                     }
                 )))
             }
-            FolderCmd::ConfirmDeletes { id } => {
+            FolderCmd::ConfirmDeletes { id, revision } => {
                 let fid = resolve_folder(api, token, &id)?;
-                let r = http::request(
-                    api,
-                    token,
+                let r = response!(
                     "POST",
                     &format!("/folders/{fid}/confirm-deletes"),
-                    Some(&json!({})),
-                )?;
+                    Some(&json!({"revision":revision})),
+                );
                 Ok(Value::String(format!(
                     "대량 삭제 확인됨: {}개 파일 삭제를 전파했습니다",
                     r["removed"].as_u64().unwrap_or(0)
                 )))
             }
-            FolderCmd::Files { id, tombstones } => {
+            FolderCmd::Files {
+                id,
+                tombstones,
+                limit,
+                after,
+            } => {
                 let fid = resolve_folder(api, token, &id)?;
-                let r = http::request(api, token, "GET", &format!("/folders/{fid}/files"), None)?;
+                let mut path = format!("/folders/{fid}/files");
+                if let Some(limit) = limit {
+                    let cursor = encode_query(after.as_deref().unwrap_or_default());
+                    path.push_str(&format!(
+                        "?limit={limit}&after={cursor}&deleted={tombstones}"
+                    ));
+                }
+                let r = response!("GET", &path, None);
                 let arr = r[if tombstones { "tombstones" } else { "files" }]
                     .as_array()
-                    .cloned()
-                    .unwrap_or_default();
+                    .context("파일 목록을 읽을 수 없습니다")?;
                 if arr.is_empty() {
                     return Ok(Value::String("파일 없음".into()));
                 }
@@ -632,18 +731,19 @@ async fn client_command(
                         f["path"].as_str().unwrap_or("")
                     ));
                 }
+                if let Some(cursor) = r["next_after"].as_str() {
+                    lines.push(format!("다음 페이지의 --after 값  {cursor}"));
+                }
                 Ok(Value::String(lines.join("\n")))
             }
             FolderCmd::Exclude { id, patterns } => {
                 let fid = resolve_folder(api, token, &id)?;
                 let ex = split_csv(&patterns);
-                let r = http::request(
-                    api,
-                    token,
+                let r = response!(
                     "PUT",
                     &format!("/folders/{fid}/options"),
                     Some(&json!({"excludes": ex})),
-                )?;
+                );
                 Ok(Value::String(format!(
                     "제외 패턴 설정됨: {:?}",
                     r["excludes"]
@@ -652,13 +752,11 @@ async fn client_command(
             FolderCmd::Subpaths { id, subpaths } => {
                 let fid = resolve_folder(api, token, &id)?;
                 let subs = split_csv(&subpaths);
-                let r = http::request(
-                    api,
-                    token,
+                let r = response!(
                     "PUT",
                     &format!("/folders/{fid}/options"),
                     Some(&json!({"selected_subpaths": subs})),
-                )?;
+                );
                 Ok(Value::String(format!(
                     "선택 동기화 하위 경로: {:?}",
                     r["selected_subpaths"]
@@ -672,9 +770,7 @@ async fn client_command(
             multi_use,
         } => {
             let fid = resolve_folder(api, token, &folder)?;
-            let r = http::request(
-                api,
-                token,
+            let r = response!(
                 "POST",
                 &format!("/folders/{fid}/invite"),
                 Some(&json!({
@@ -682,11 +778,8 @@ async fn client_command(
                     "expires_in_secs": expires,
                     "one_time": !multi_use,
                 })),
-            )?;
-            if json_mode {
-                Ok(r)
-            } else {
-                Ok(Value::String(format!(
+            );
+            Ok(Value::String(format!(
                     "{}\n({}) · {} · 주소 {} · 만료 {}\n※ 이 링크에는 폴더 키가 들어 있어 비밀번호급입니다 — 지금 한 번만 표시됩니다. 로그·채팅에 남기지 말고, 필요하면 즉시 폐기(revoke)하세요.",
                     r["link"].as_str().unwrap_or(""),
                     if read_only {
@@ -704,8 +797,7 @@ async fn client_command(
                         .as_i64()
                         .map(|e| format!("unix {e}"))
                         .unwrap_or_else(|| "없음".into())
-                )))
-            }
+            )))
         }
         Cmd::Join {
             link,
@@ -713,9 +805,7 @@ async fn client_command(
             name,
             preserve_existing,
         } => {
-            let r = http::request(
-                api,
-                token,
+            let r = response!(
                 "POST",
                 "/invites/accept",
                 Some(&json!({
@@ -724,9 +814,14 @@ async fn client_command(
                     "name": name,
                     "preserve_existing": preserve_existing
                 })),
-            )?;
+            );
             Ok(Value::String(format!(
-                "폴더 합류: {} ({}) id={}{}",
+                "{}  {} ({}) id={}{}",
+                if r["pending_join"] == true {
+                    "폴더 합류 대기 중"
+                } else {
+                    "폴더 합류 완료"
+                },
                 r["name"].as_str().unwrap_or(""),
                 r["path"].as_str().unwrap_or(""),
                 r["id"].as_str().unwrap_or(""),
@@ -739,7 +834,7 @@ async fn client_command(
         }
         Cmd::Peer { cmd } => match cmd {
             PeerCmd::List => {
-                let r = http::request(api, token, "GET", "/peers", None)?;
+                let r = response!("GET", "/peers", None);
                 let ps = r["peers"].as_array().cloned().unwrap_or_default();
                 if ps.is_empty() {
                     return Ok(Value::String("피어 없음".into()));
@@ -762,28 +857,16 @@ async fn client_command(
                 Ok(Value::String(lines.join("\n")))
             }
             PeerCmd::Add { address } => {
-                http::request(
-                    api,
-                    token,
-                    "POST",
-                    "/peers",
-                    Some(&json!({"address": address})),
-                )?;
+                response!("POST", "/peers", Some(&json!({"address": address})),);
                 Ok(Value::String(format!("수동 피어 주소 추가: {address}")))
             }
             PeerCmd::Rm { device_id } => {
-                http::request(api, token, "DELETE", &format!("/peers/{device_id}"), None)?;
+                response!("DELETE", &format!("/peers/{device_id}"), None);
                 Ok(Value::String(format!("피어 제거됨: {device_id}")))
             }
         },
         Cmd::Events { limit, since } => {
-            let r = http::request(
-                api,
-                token,
-                "GET",
-                &format!("/events?since={since}&limit={limit}"),
-                None,
-            )?;
+            let r = response!("GET", &format!("/events?since={since}&limit={limit}"), None,);
             let evs = r["events"].as_array().cloned().unwrap_or_default();
             if evs.is_empty() {
                 return Ok(Value::String("이벤트 없음".into()));
@@ -802,22 +885,8 @@ async fn client_command(
         }
         Cmd::History { folder, path } => {
             let fid = resolve_folder(api, token, &folder)?;
-            let enc: String = path
-                .bytes()
-                .map(|b| match b {
-                    b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                        (b as char).to_string()
-                    }
-                    _ => format!("%{b:02X}"),
-                })
-                .collect();
-            let r = http::request(
-                api,
-                token,
-                "GET",
-                &format!("/folders/{fid}/history?path={enc}"),
-                None,
-            )?;
+            let enc = encode_query(&path);
+            let r = response!("GET", &format!("/folders/{fid}/history?path={enc}"), None,);
             let vs = r["versions"].as_array().cloned().unwrap_or_default();
             if vs.is_empty() {
                 return Ok(Value::String("히스토리 없음".into()));
@@ -844,18 +913,16 @@ async fn client_command(
             version_id,
         } => {
             let fid = resolve_folder(api, token, &folder)?;
-            http::request(
-                api,
-                token,
+            response!(
                 "POST",
                 &format!("/folders/{fid}/restore"),
                 Some(&json!({"path": path, "version_id": version_id})),
-            )?;
+            );
             Ok(Value::String(format!("복원됨: {path} ← 버전 {version_id}")))
         }
         Cmd::Trash { cmd } => match cmd {
             TrashCmd::List => {
-                let r = http::request(api, token, "GET", "/trash", None)?;
+                let r = response!("GET", "/trash", None);
                 let tr = r["trash"].as_array().cloned().unwrap_or_default();
                 if tr.is_empty() {
                     return Ok(Value::String("휴지통 비어 있음".into()));
@@ -876,13 +943,7 @@ async fn client_command(
                 Ok(Value::String(lines.join("\n")))
             }
             TrashCmd::Restore { id } => {
-                http::request(
-                    api,
-                    token,
-                    "POST",
-                    &format!("/trash/{id}/restore"),
-                    Some(&json!({})),
-                )?;
+                response!("POST", &format!("/trash/{id}/restore"), Some(&json!({})),);
                 Ok(Value::String(format!("휴지통에서 복원됨: id={id}")))
             }
         },
@@ -900,7 +961,7 @@ async fn client_command(
                 } else {
                     format!("/requests?{}", q.join("&"))
                 };
-                let r = http::request(api, token, "GET", &path, None)?;
+                let r = response!("GET", &path, None);
                 let reqs = r["requests"].as_array().cloned().unwrap_or_default();
                 if reqs.is_empty() {
                     return Ok(Value::String("요청 없음".into()));
@@ -924,31 +985,27 @@ async fn client_command(
             }
             RequestsCmd::Approve { folder, req } => {
                 let fid = resolve_folder(api, token, &folder)?;
-                http::request(
-                    api,
-                    token,
+                response!(
                     "POST",
                     &format!("/folders/{fid}/requests/{req}/approve"),
                     Some(&json!({})),
-                )?;
+                );
                 Ok(Value::String(format!(
                     "쓰기 요청 승인됨: {req} — 피어가 읽기/쓰기로 전환됩니다"
                 )))
             }
             RequestsCmd::Reject { folder, req } => {
                 let fid = resolve_folder(api, token, &folder)?;
-                http::request(
-                    api,
-                    token,
+                response!(
                     "POST",
                     &format!("/folders/{fid}/requests/{req}/reject"),
                     Some(&json!({})),
-                )?;
+                );
                 Ok(Value::String(format!("쓰기 요청 거부됨: {req}")))
             }
         },
         Cmd::Discovery => {
-            let r = http::request(api, token, "GET", "/discovery", None)?;
+            let r = response!("GET", "/discovery", None);
             let d = &r["discovery"];
             let mut lines = vec![format!(
                 "Tailscale: {} ({}) · 자체 주소: {}",

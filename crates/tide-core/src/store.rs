@@ -33,6 +33,19 @@ impl ChunkStore {
         self.path_for(hash).is_file()
     }
 
+    /// A file's presence alone is insufficient to resume a transfer. A
+    /// damaged local blob is replaceable, while I/O errors must be reported.
+    pub fn has_verified(&self, hash: &str, key: &FolderKey) -> Result<bool> {
+        if !self.has(hash) {
+            return Ok(false);
+        }
+        match self.get_plaintext(hash, key) {
+            Ok(_) => Ok(true),
+            Err(TideError::Corrupt(_) | TideError::Crypto(_)) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     pub fn count(&self) -> usize {
         let mut n = 0;
         if let Ok(dirs) = fs::read_dir(&self.root) {
@@ -47,30 +60,20 @@ impl ChunkStore {
 
     fn write_atomic(&self, hash: &str, data: &[u8]) -> Result<()> {
         let path = self.path_for(hash);
-        if path.is_file() {
-            return Ok(());
-        }
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
         let tmp = path.with_extension(format!("tmp-{:016x}", rand_u64()));
-        fs::write(&tmp, data)?;
-        match fs::rename(&tmp, &path) {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                let _ = fs::remove_file(&tmp);
-                if path.is_file() {
-                    Ok(())
-                } else {
-                    Err(e.into())
-                }
-            }
+        if let Err(e) = fs::write(&tmp, data).and_then(|_| fs::rename(&tmp, &path)) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.into());
         }
+        Ok(())
     }
 
-    /// Encrypt and store a plaintext chunk (no-op if already present).
+    /// Reuse verified chunks and repair damaged ones from the source file.
     pub fn put_plaintext(&self, hash: &str, plaintext: &[u8], key: &FolderKey) -> Result<()> {
-        if self.has(hash) {
+        if self.has_verified(hash, key)? {
             return Ok(());
         }
         let blob = key.encrypt_chunk(plaintext, hash)?;
@@ -119,4 +122,22 @@ impl ChunkStore {
 fn rand_u64() -> u64 {
     use rand::RngCore;
     rand::rngs::OsRng.next_u64()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_fresh_scan_repairs_a_damaged_cached_chunk() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChunkStore::new(dir.path().to_owned());
+        let key = FolderKey::generate();
+        let data = b"intact original";
+        let hash = crate::crypto::blake3_hex(data);
+        store.put_plaintext(&hash, data, &key).unwrap();
+        fs::write(store.path_for(&hash), b"damaged").unwrap();
+        store.put_plaintext(&hash, data, &key).unwrap();
+        assert_eq!(store.get_plaintext(&hash, &key).unwrap(), data);
+    }
 }

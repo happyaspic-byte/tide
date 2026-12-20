@@ -180,7 +180,7 @@ impl IgnoreMatcher {
             return true;
         }
         // Tide internals are never synced.
-        if rel_path == ".tide" || rel_path.starts_with(".tide/") {
+        if rel_path.split('/').any(|part| part == ".tide") {
             return true;
         }
         // Resilio Sync metadata is never indexed or synced (folder adoption).

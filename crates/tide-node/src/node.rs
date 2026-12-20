@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tide_core::chunker::{self, Manifest};
+use tide_core::chunker::Manifest;
 use tide_core::config::NodeConfig;
 use tide_core::crypto::FolderKey;
 use tide_core::db::{
@@ -22,10 +22,11 @@ use tide_core::store::ChunkStore;
 use tide_core::{now_ms, now_secs};
 use tide_net::discovery::DiscoveredPeer;
 use tide_net::protocol::Wire;
-use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex, OwnedMutexGuard};
+use tokio::sync::{oneshot, watch, Mutex as AsyncMutex, OwnedMutexGuard};
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 
+use crate::scan::DeletePolicy;
 use crate::util::{default_device_name, random_hex};
 
 #[derive(Clone)]
@@ -34,6 +35,8 @@ pub struct Node {
 }
 
 pub(crate) struct NodeInner {
+    // Retain the OS lock for the lifetime of all writers, including blocking tasks.
+    _data_lock: std::fs::File,
     pub config: NodeConfig,
     pub identity: Identity,
     pub device_name: String,
@@ -43,17 +46,13 @@ pub(crate) struct NodeInner {
     pub epoch: AtomicU64,
     pub transfers: Mutex<HashMap<String, TransferInfo>>,
     pub sessions: Mutex<HashMap<String, SessionRegistryEntry>>,
+    registration: AsyncMutex<()>,
     pub scan_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     pub listen_addr: Mutex<Option<SocketAddr>>,
     pub api_addr: Mutex<Option<SocketAddr>>,
     pub discovery: Mutex<DiscoverySnapshot>,
     pub extra_addresses: Mutex<HashSet<String>>,
-    pub pending_claims: Mutex<HashMap<String, tide_net::protocol::InviteClaim>>,
-    /// Requests sent to any connected peer session (parallel chunk reception).
-    /// Keyed by a node-wide req_id (>= 2^32, disjoint from per-session ids).
-    pub pending_requests: Mutex<HashMap<u64, (String, oneshot::Sender<Wire>)>>,
-    pub req_seq: AtomicU64,
-    pub dialing: Mutex<HashSet<String>>,
+    pub dialing: Mutex<HashMap<String, usize>>,
     pub dial_cooldown: Mutex<HashMap<String, i64>>,
     pub stats: Stats,
     pub shutdown: watch::Sender<bool>,
@@ -61,7 +60,7 @@ pub(crate) struct NodeInner {
     pub tls_client_config: Arc<rustls::ClientConfig>,
     pub conn_seq: AtomicU64,
     pub bg_tasks: Mutex<Vec<JoinHandle<()>>>,
-    pub watchers: Mutex<HashSet<String>>,
+    pub watchers: Mutex<HashMap<String, oneshot::Sender<()>>>,
 }
 
 #[derive(Default)]
@@ -70,14 +69,12 @@ pub(crate) struct Stats {
     pub chunks_received: AtomicU64,
     pub bytes_served: AtomicU64,
     pub bytes_received: AtomicU64,
+    pub index_entries_sent: AtomicU64,
+    pub index_batches_sent: AtomicU64,
+    pub files_examined: AtomicU64,
+    pub full_scans: AtomicU64,
+    pub incremental_scans: AtomicU64,
     pub sessions_total: AtomicU64,
-}
-
-#[derive(Clone, Debug)]
-#[allow(clippy::large_enum_variant)]
-pub(crate) enum SessionCmd {
-    SendWire(Wire),
-    Shutdown,
 }
 
 pub(crate) struct SessionRegistryEntry {
@@ -85,10 +82,10 @@ pub(crate) struct SessionRegistryEntry {
     pub peer_id: String,
     pub peer_name: String,
     pub canonical: bool,
-    pub cmd_tx: mpsc::Sender<SessionCmd>,
-    /// Raw wire writer of this session (used for cross-session chunk requests
-    /// without going through the session's main loop).
-    pub write_tx: mpsc::Sender<Wire>,
+    /// Replacing this registry entry wakes the previous session, even when
+    /// its writer is full or its sync loop is waiting on a file.
+    pub _cancel_on_drop: oneshot::Sender<()>,
+    pub io: Arc<crate::session::SessionIo>,
     pub connected_addr: Option<String>,
     pub shared_folders: Vec<String>,
 }
@@ -124,6 +121,9 @@ pub struct PendingMassDelete {
     pub max_ratio_percent: u32,
     pub reason: String,
     pub sample_paths: Vec<String>,
+    /// Covers every held path and version, including those outside the preview.
+    #[serde(default)]
+    pub revision: String,
     pub created_ms: i64,
 }
 
@@ -133,11 +133,10 @@ impl PendingMassDelete {
     }
 }
 
-pub(crate) fn read_mass_delete_hold(db: &Db, folder_id: &str) -> Option<PendingMassDelete> {
-    db.get_meta(&PendingMassDelete::meta_key(folder_id))
-        .ok()
-        .flatten()
-        .and_then(|s| serde_json::from_str::<PendingMassDelete>(&s).ok())
+pub(crate) fn read_mass_delete_hold(db: &Db, folder_id: &str) -> Result<Option<PendingMassDelete>> {
+    db.get_meta(&PendingMassDelete::meta_key(folder_id))?
+        .map(|s| serde_json::from_str(&s).map_err(TideError::from))
+        .transpose()
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
@@ -164,6 +163,8 @@ pub struct FolderStatus {
     pub created_at: i64,
     pub chunk_size: u32,
     pub peers: Vec<FolderPeer>,
+    /// The inviter was unavailable; no invitation data is exposed here.
+    pub pending_join: bool,
     /// Set when a scan's deletions were held back by the mass-delete guard.
     #[serde(default)]
     pub pending_mass_delete: Option<PendingMassDelete>,
@@ -204,6 +205,16 @@ pub struct StatsSnapshot {
     pub chunks_received: u64,
     pub bytes_served: u64,
     pub bytes_received: u64,
+    #[serde(default)]
+    pub index_entries_sent: u64,
+    #[serde(default)]
+    pub index_batches_sent: u64,
+    #[serde(default)]
+    pub files_examined: u64,
+    #[serde(default)]
+    pub full_scans: u64,
+    #[serde(default)]
+    pub incremental_scans: u64,
     pub sessions_total: u64,
 }
 
@@ -237,8 +248,10 @@ pub struct NodeHandle {
 impl NodeHandle {
     /// Stop background tasks and wait briefly for them to finish.
     pub async fn stop(self) {
-        if let Some(h) = self.api_task.lock().unwrap().take() {
+        let api = self.api_task.lock().unwrap().take();
+        if let Some(h) = api {
             h.abort();
+            let _ = h.await;
         }
         self.node.shutdown_and_wait().await;
     }
@@ -258,6 +271,18 @@ impl Node {
     pub async fn start(config: NodeConfig) -> Result<NodeHandle> {
         config.validate()?;
         std::fs::create_dir_all(&config.data_dir)?;
+        let data_lock = std::fs::File::options()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(config.data_dir.join("tide.lock"))?;
+        data_lock.try_lock().map_err(|e| {
+            TideError::Config(format!(
+                "cannot lock data directory {} (another tide node may be running): {e}",
+                config.data_dir.display()
+            ))
+        })?;
         let folders_root = config.data_dir.join("folders");
         let trash_dir = config.data_dir.join("trash");
         std::fs::create_dir_all(&folders_root)?;
@@ -278,6 +303,7 @@ impl Node {
         let (shutdown_tx, _) = watch::channel(false);
 
         let inner = Arc::new(NodeInner {
+            _data_lock: data_lock,
             config: config.clone(),
             identity,
             device_name,
@@ -287,15 +313,13 @@ impl Node {
             epoch: AtomicU64::new(1),
             transfers: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
+            registration: AsyncMutex::new(()),
             scan_locks: Mutex::new(HashMap::new()),
             listen_addr: Mutex::new(None),
             api_addr: Mutex::new(None),
             discovery: Mutex::new(DiscoverySnapshot::default()),
             extra_addresses: Mutex::new(HashSet::new()),
-            pending_claims: Mutex::new(HashMap::new()),
-            pending_requests: Mutex::new(HashMap::new()),
-            req_seq: AtomicU64::new(1u64 << 32),
-            dialing: Mutex::new(HashSet::new()),
+            dialing: Mutex::new(HashMap::new()),
             dial_cooldown: Mutex::new(HashMap::new()),
             stats: Stats::default(),
             shutdown: shutdown_tx,
@@ -303,7 +327,7 @@ impl Node {
             tls_client_config: tls_client,
             conn_seq: AtomicU64::new(1),
             bg_tasks: Mutex::new(Vec::new()),
-            watchers: Mutex::new(HashSet::new()),
+            watchers: Mutex::new(HashMap::new()),
         });
         let node = Node { inner };
 
@@ -321,12 +345,21 @@ impl Node {
         // Scan existing folders (rescan recovery after restart).
         let folders = node.list_folders()?;
         for f in &folders {
+            if let Err(e) = crate::sync::clean_interrupted_files(&node, f) {
+                node.add_event(
+                    Some(&f.id),
+                    "error",
+                    &format!("중단된 임시 파일 정리 실패: {e}"),
+                );
+            }
             node.maybe_import_resilio_ignore(f);
             node.ensure_watcher(f);
             if let Err(e) = node.rescan_folder(&f.id).await {
                 node.add_event(Some(&f.id), "error", &format!("초기 스캔 실패: {e}"));
             }
         }
+
+        node.start_gc();
 
         // Spawn listener accept loop.
         node.spawn_tracked(crate::runtime::accept_loop(node.clone(), listener));
@@ -372,14 +405,17 @@ impl Node {
     where
         F: std::future::Future<Output = ()> + Send + 'static,
     {
-        let h = tokio::spawn(fut);
         let mut tasks = self.inner.bg_tasks.lock().unwrap();
+        if self.is_shutting_down() {
+            return;
+        }
+        let h = tokio::spawn(fut);
         tasks.retain(|t| !t.is_finished());
         tasks.push(h);
     }
 
     pub async fn shutdown_and_wait(&self) {
-        let _ = self.inner.shutdown.send(true);
+        self.inner.shutdown.send_replace(true);
         let handles: Vec<JoinHandle<()>> = {
             let mut tasks = self.inner.bg_tasks.lock().unwrap();
             tasks.drain(..).collect()
@@ -390,10 +426,9 @@ impl Node {
                 .is_err()
             {
                 h.abort();
+                let _ = h.await;
             }
         }
-        // Give aborted session tasks a moment to release DB locks.
-        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
     pub fn bump_epoch(&self) -> u64 {
@@ -456,27 +491,45 @@ impl Node {
             .ok_or_else(|| TideError::NotFound(format!("folder {id}")))
     }
 
-    /// Add a new local folder as owner and run the first scan.
-    pub async fn add_folder(&self, path: &Path, name: Option<&str>) -> Result<Folder> {
-        let path_buf = if path.exists() {
-            std::fs::canonicalize(path)?
-        } else {
+    // Called under the registration lock before renaming any user files.
+    fn new_folder_path(&self, path: &Path) -> Result<PathBuf> {
+        if !path.try_exists()? {
             std::fs::create_dir_all(path)?;
-            std::fs::canonicalize(path)?
-        };
-        if !path_buf.is_dir() {
+        }
+        let root = path.canonicalize()?;
+        if !root.is_dir() || root.to_str().is_none() {
             return Err(TideError::input(format!(
-                "{} is not a directory",
-                path_buf.display()
+                "not a UTF-8 directory: {}",
+                root.display()
             )));
         }
-        let path_str = path_buf.to_string_lossy().to_string();
+        let data = self.config().data_dir.canonicalize()?;
+        // A default ~/.tide beneath a shared home directory is permanently
+        // excluded. A custom state directory must never index its own writes.
+        if root.starts_with(&data)
+            || data
+                .strip_prefix(&root)
+                .is_ok_and(|rel| !rel.iter().any(|part| part == ".tide" || part == ".sync"))
         {
-            let db = self.inner.db.lock().unwrap();
-            if db.list_folders()?.iter().any(|f| f.path == path_str) {
-                return Err(TideError::input("folder is already added"));
-            }
+            return Err(TideError::input(
+                "동기화 폴더와 tide 데이터 디렉터리가 겹칩니다",
+            ));
         }
+        if self
+            .list_folders()?
+            .iter()
+            .any(|f| Path::new(&f.path) == root)
+        {
+            return Err(TideError::input("folder is already added"));
+        }
+        Ok(root)
+    }
+
+    /// Add a new local folder as owner and run the first scan.
+    pub async fn add_folder(&self, path: &Path, name: Option<&str>) -> Result<Folder> {
+        let registration = self.inner.registration.lock().await;
+        let path_buf = self.new_folder_path(path)?;
+        let path_str = path_buf.to_string_lossy().to_string();
         let folder_name = name
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
@@ -498,31 +551,43 @@ impl Node {
             created_at: now_ms(),
             chunk_size: self.inner.config.chunk_size as u32,
         };
+        std::fs::create_dir_all(self.chunk_store(&folder.id).root())?;
         {
             let db = self.inner.db.lock().unwrap();
+            let tx = db.conn().unchecked_transaction()?;
             db.add_folder(&folder)?;
             db.add_event(
                 Some(&folder.id),
                 "folder_added",
                 &format!("폴더 추가: {}", folder.name),
             )?;
+            tx.commit()?;
         }
-        std::fs::create_dir_all(self.inner.folders_root.join(&folder.id).join("chunks"))?;
+        drop(registration);
         // Folder adoption: ignore Resilio `.sync/` and import `.sync/IgnoreList`
         // once into `.tideignore` (silently skipped if there is none).
         self.maybe_import_resilio_ignore(&folder);
         self.ensure_watcher(&folder);
         self.bump_epoch();
-        let _ = self.rescan_folder(&folder.id).await;
+        if let Err(e) = self.rescan_folder(&folder.id).await {
+            self.add_event(Some(&folder.id), "error", &format!("초기 스캔 실패: {e}"));
+        }
         Ok(folder)
     }
 
     /// Remove a folder from tide (does not delete files on disk).
     pub async fn remove_folder(&self, id: &str) -> Result<()> {
+        let _guard = self.lock_scan(id).await;
         let folder = self.require_folder(id)?;
         {
             let db = self.inner.db.lock().unwrap();
             db.remove_folder(id)?;
+            // Restart affected connections with the reduced folder list.
+            self.inner
+                .sessions
+                .lock()
+                .unwrap()
+                .retain(|_, s| !s.shared_folders.iter().any(|folder| folder == id));
             let _ = db.add_event(
                 None,
                 "folder_removed",
@@ -549,7 +614,19 @@ impl Node {
             .unwrap()
             .set_folder_options(id, &subs, &ex)?;
         self.bump_epoch();
+        self.request_index(id);
         self.require_folder(id)
+    }
+
+    /// Selective sync may now cover paths skipped at the previous cursor.
+    fn request_index(&self, folder_id: &str) {
+        for peer in self.inner.sessions.lock().unwrap().values() {
+            if peer.shared_folders.iter().any(|id| id == folder_id) {
+                let _ = peer.io.tx.try_send(Wire::ChangeNotify {
+                    folder_id: Some(folder_id.to_owned()),
+                });
+            }
+        }
     }
 
     /// Rescan one folder: diff disk vs index, update chunks/journal/history.
@@ -560,14 +637,32 @@ impl Node {
     /// Rescan one folder. With `allow_mass_delete` the mass-delete guard is
     /// bypassed for this scan (explicit user confirmation).
     pub async fn rescan_folder_with(&self, id: &str, allow_mass_delete: bool) -> Result<ScanStats> {
-        let folder = self.require_folder(id)?;
+        self.scan(
+            id,
+            if allow_mass_delete {
+                DeletePolicy::Force
+            } else {
+                DeletePolicy::Guard
+            },
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn scan(
+        &self,
+        id: &str,
+        policy: DeletePolicy,
+        paths: Option<HashSet<PathBuf>>,
+    ) -> Result<ScanStats> {
         let guard = self.lock_scan(id).await;
+        let folder = self.require_folder(id)?;
         let node = self.clone();
         let folder2 = folder.clone();
         let (stats, changed) =
             tokio::task::spawn_blocking(move || -> Result<(ScanStats, Vec<String>)> {
                 let _guard = guard;
-                crate::scan::scan_folder_blocking(&node, &folder2, allow_mass_delete)
+                crate::scan::scan_folder_blocking(&node, &folder2, policy, paths)
             })
             .await
             .map_err(|e| TideError::input(format!("scan task failed: {e}")))??;
@@ -575,15 +670,30 @@ impl Node {
         if !changed.is_empty() || stats.removed > 0 || stats.added > 0 || stats.changed > 0 {
             self.bump_epoch();
         }
-        if folder.read_only && !changed.is_empty() {
-            self.note_readonly_changes(&folder, &changed);
+        if changed.iter().any(|path| path == ".tideignore") {
+            self.request_index(id);
         }
         Ok(stats)
     }
 
-    /// Confirm a held mass deletion: rescan the folder and propagate deletions.
+    /// Confirm only the most recent set, never newly missing paths.
     pub async fn confirm_mass_delete(&self, id: &str) -> Result<ScanStats> {
-        self.rescan_folder_with(id, true).await
+        self.confirm_mass_delete_at(id, None).await
+    }
+
+    pub async fn confirm_mass_delete_at(
+        &self,
+        id: &str,
+        revision: Option<String>,
+    ) -> Result<ScanStats> {
+        let specific = revision.is_some();
+        let stats = self.scan(id, DeletePolicy::Confirm(revision), None).await?;
+        if stats.held_deletions > 0 || (specific && stats.removed == 0) {
+            return Err(TideError::input(
+                "보류된 삭제 대상이 바뀌었습니다. 상태를 다시 확인한 뒤 승인하세요.",
+            ));
+        }
+        Ok(stats)
     }
 
     // ---------- invites ----------
@@ -711,6 +821,12 @@ impl Node {
         }
     }
 
+    /// Has the inviter yet to acknowledge this folder registration?
+    pub fn join_pending(&self, folder_id: &str) -> Result<bool> {
+        let db = self.inner.db.lock().unwrap();
+        Ok(db.get_meta(&format!("pending_join:{folder_id}"))?.is_some())
+    }
+
     /// Join a folder shared by another device through an invite link.
     /// Refuses when the target local folder is not empty (see
     /// [`Node::join_folder_with_options`]).
@@ -746,28 +862,15 @@ impl Node {
         if payload.address.trim().is_empty() {
             return Err(TideError::Invite("invite link has no peer address".into()));
         }
-        {
-            let db = self.inner.db.lock().unwrap();
-            if db.get_folder(&payload.folder_id)?.is_some() {
-                return Err(TideError::input("folder is already joined"));
-            }
+        let registration = self.inner.registration.lock().await;
+        if self.get_folder(&payload.folder_id)?.is_some() {
+            return Err(TideError::input("folder is already joined"));
         }
-        let path_buf = if path.exists() {
-            std::fs::canonicalize(path)?
-        } else {
-            std::fs::create_dir_all(path)?;
-            std::fs::canonicalize(path)?
-        };
-        if !path_buf.is_dir() {
-            return Err(TideError::input(format!(
-                "{} is not a directory",
-                path_buf.display()
-            )));
-        }
+        let path_buf = self.new_folder_path(path)?;
 
         // A1: initial-join protection for non-empty local folders.
         let existing_matcher = tide_core::ignore::IgnoreMatcher::load(&path_buf, &[]);
-        let existing_files = collect_existing_local_files(&path_buf, &existing_matcher);
+        let existing_files = collect_existing_local_files(&path_buf, &existing_matcher)?;
         if !existing_files.is_empty() && !preserve_existing {
             let sample: Vec<String> = existing_files.iter().take(5).cloned().collect();
             let msg = format!(
@@ -787,6 +890,7 @@ impl Node {
             }
             return Err(TideError::input(msg));
         }
+        std::fs::create_dir_all(self.chunk_store(&payload.folder_id).root())?;
         let mut preserved: Vec<(String, String)> = Vec::new();
         if preserve_existing && !existing_files.is_empty() {
             preserved = preserve_existing_files(&path_buf, &self.device_name(), &existing_files)?;
@@ -807,8 +911,9 @@ impl Node {
             created_at: now_ms(),
             chunk_size: self.inner.config.chunk_size as u32,
         };
-        {
+        let registered = (|| -> Result<()> {
             let db = self.inner.db.lock().unwrap();
+            let tx = db.conn().unchecked_transaction()?;
             db.add_folder(&folder)?;
             db.upsert_folder_peer(
                 &folder.id,
@@ -816,11 +921,21 @@ impl Node {
                 &payload.inviter_name,
                 false,
             )?;
+            // A direct invite handshake follows. Do not let the background
+            // loop dial this newly visible address without the claim.
+            crate::runtime::set_dial_cooldown(self, &payload.address);
             db.upsert_peer(
                 &payload.inviter_id,
                 &payload.inviter_name,
                 Some(&payload.address),
             )?;
+            // Save the retry and the new folder together so a process exit
+            // during the first handshake cannot leave an unreachable folder.
+            db.set_meta(
+                &format!("pending_join:{}", folder.id),
+                &payload.seal_pending(&self.inner.identity)?,
+            )?;
+            tx.commit()?;
             let _ = db.add_event(
                 Some(&folder.id),
                 "folder_joined",
@@ -850,7 +965,23 @@ impl Node {
                     ),
                 );
             }
+            Ok(())
+        })();
+        if let Err(e) = registered {
+            let leftover = restore_preserved_files(&path_buf, &preserved);
+            if !leftover.is_empty() {
+                self.add_event(
+                    None,
+                    "join_preserve_rollback_failed",
+                    &format!(
+                        "등록 실패 후 복원하지 못한 파일 {}개가 충돌 사본으로 남았습니다",
+                        leftover.len()
+                    ),
+                );
+            }
+            return Err(e);
         }
+        drop(registration);
         if !preserved.is_empty() {
             tracing::info!(
                 folder = %folder.id,
@@ -858,49 +989,32 @@ impl Node {
                 "preserved existing local files as conflict copies before joining"
             );
         }
-        std::fs::create_dir_all(self.inner.folders_root.join(&folder.id).join("chunks"))?;
         self.ensure_watcher(&folder);
-        self.inner
-            .extra_addresses
-            .lock()
-            .unwrap()
-            .insert(payload.address.clone());
         self.bump_epoch();
 
-        let claim = tide_net::protocol::InviteClaim {
-            invite_id: payload.invite_id.clone(),
-            token: payload.token.clone(),
-        };
         let addr = payload.address.clone();
         // Keep the dial loop from racing a second connection to the same address.
-        self.inner.dialing.lock().unwrap().insert(addr.clone());
+        let dial = crate::runtime::DialGuard::begin(self, &addr);
         let attempt = tokio::time::timeout(
             Duration::from_millis(self.config().connect_timeout_ms.max(1000) + 2000),
-            crate::runtime::dial_and_handshake(
-                self,
-                &addr,
-                Some(&payload.inviter_id),
-                Some(claim.clone()),
-            ),
+            crate::runtime::dial_and_handshake(self, &addr, Some(&payload)),
         )
         .await;
+        drop(dial);
         match attempt {
             Ok(Ok((stream, info))) => {
+                self.inner
+                    .db
+                    .lock()
+                    .unwrap()
+                    .delete_meta(&format!("pending_join:{}", folder.id))?;
                 let node2 = self.clone();
                 let addr2 = addr.clone();
                 self.spawn_tracked(async move {
-                    crate::session::run_established(
-                        node2.clone(),
-                        stream,
-                        info,
-                        Some(addr2.clone()),
-                    )
-                    .await;
-                    node2.inner.dialing.lock().unwrap().remove(&addr2);
+                    crate::session::run_established(node2, stream, info, Some(addr2)).await;
                 });
             }
             Ok(Err(TideError::Invite(reason))) => {
-                self.inner.dialing.lock().unwrap().remove(&addr);
                 // The inviter explicitly refused the invite (used/expired/revoked).
                 {
                     let db = self.inner.db.lock().unwrap();
@@ -932,13 +1046,6 @@ impl Node {
                 return Err(TideError::Invite(reason));
             }
             Ok(Err(_)) | Err(_) => {
-                self.inner.dialing.lock().unwrap().remove(&addr);
-                // Offline or unreachable: keep the folder and retry with the claim.
-                self.inner
-                    .pending_claims
-                    .lock()
-                    .unwrap()
-                    .insert(payload.address.clone(), claim);
                 self.add_event(
                     Some(&folder.id),
                     "error",
@@ -946,7 +1053,9 @@ impl Node {
                 );
             }
         }
-        let _ = self.rescan_folder(&folder.id).await;
+        if let Err(e) = self.rescan_folder(&folder.id).await {
+            self.add_event(Some(&folder.id), "error", &format!("초기 스캔 실패: {e}"));
+        }
         Ok(folder)
     }
 
@@ -998,16 +1107,18 @@ impl Node {
             return Err(TideError::InviteUsed);
         }
         if !already {
+            let tx = db.conn().unchecked_transaction()?;
             db.mark_invite_used(&inv.id, now_secs())?;
             db.upsert_folder_peer(&inv.folder_id, peer_id, peer_name, inv.read_only)?;
-            let _ = db.add_event(
+            db.add_event(
                 Some(&inv.folder_id),
                 "invite_redeemed",
                 &format!(
                     "초대 링크로 피어 합류: {peer_name} ({})",
                     &peer_id[..peer_id.len().min(12)]
                 ),
-            );
+            )?;
+            tx.commit()?;
         }
         db.folders_for_peer(peer_id)
     }
@@ -1019,15 +1130,34 @@ impl Node {
     }
 
     pub fn list_tombstones(&self, folder_id: &str) -> Result<Vec<Entry>> {
-        Ok(self
-            .inner
+        self.inner
             .db
             .lock()
             .unwrap()
-            .list_entries(folder_id)?
-            .into_iter()
-            .filter(|e| e.deleted)
-            .collect())
+            .entries_after(folder_id, "", None, Some(true))
+    }
+
+    pub fn file_page(
+        &self,
+        folder_id: &str,
+        after: &str,
+        limit: Option<usize>,
+        deleted: Option<bool>,
+    ) -> Result<(Vec<Entry>, Option<String>)> {
+        if limit.is_some_and(|n| !(1..=1000).contains(&n)) {
+            return Err(TideError::input("limit must be between 1 and 1000"));
+        }
+        let db = self.inner.db.lock().unwrap();
+        if db.get_folder(folder_id)?.is_none() {
+            return Err(TideError::NotFound(format!("folder {folder_id}")));
+        }
+        let mut entries = db.entries_after(folder_id, after, limit.map(|n| n + 1), deleted)?;
+        let mut next = None;
+        if limit.is_some_and(|n| entries.len() > n) {
+            entries.pop();
+            next = entries.last().map(|entry| entry.path.clone());
+        }
+        Ok((entries, next))
     }
 
     pub fn list_partials(&self, folder_id: &str) -> Result<Vec<(String, String)>> {
@@ -1044,163 +1174,6 @@ impl Node {
 
     pub fn list_trash(&self) -> Result<Vec<TrashRecord>> {
         self.inner.db.lock().unwrap().list_trash()
-    }
-
-    /// Restore an older version from history as the current file (creates a new change to sync).
-    pub async fn restore_version(
-        &self,
-        folder_id: &str,
-        path: &str,
-        version_id: i64,
-    ) -> Result<Entry> {
-        tide_core::paths::validate_rel_path(path)?;
-        let folder = self.require_folder(folder_id)?;
-        let v = {
-            let db = self.inner.db.lock().unwrap();
-            db.get_version(version_id)?
-                .ok_or_else(|| TideError::NotFound(format!("version {version_id}")))?
-        };
-        if v.folder_id != folder_id || v.path != path {
-            return Err(TideError::input("version does not belong to this path"));
-        }
-        let root = PathBuf::from(&folder.path);
-        let store = self.chunk_store(folder_id);
-        let manifest = {
-            let db = self.inner.db.lock().unwrap();
-            db.get_manifest(&v.file_hash)?
-        };
-        let manifest =
-            manifest.ok_or_else(|| TideError::Corrupt("history manifest missing".into()))?;
-        chunker::validate_manifest(&manifest)?;
-        let _guard = self.lock_scan(folder_id).await;
-        // Write file.
-        let target = crate::util::safe_target_path(&root, path)?;
-        let tmp = target.with_file_name(format!(".tide.tmp.{}", random_hex(8)));
-        chunker::write_file_from_chunks(&tmp, &manifest, |_, h| {
-            store.get_plaintext(h, &folder.folder_key)
-        })?;
-        std::fs::rename(&tmp, &target)?;
-        let now = now_ms();
-        let mtime = crate::util::path_mtime_ms(&target);
-
-        let db = self.inner.db.lock().unwrap();
-        let old = db.get_entry(folder_id, path)?;
-        let new_version = old.as_ref().map(|e| e.version + 1).unwrap_or(1);
-        let synced = old.as_ref().and_then(|e| e.synced_hash.clone());
-        if let Some(o) = &old {
-            if !o.deleted {
-                let _ = db.add_version(
-                    folder_id,
-                    o,
-                    "before_restore",
-                    self.inner.config.history_limit,
-                );
-            }
-        }
-        let entry = Entry {
-            path: path.to_string(),
-            file_hash: v.file_hash.clone(),
-            size: v.size,
-            mtime_ms: mtime.max(now / 1000),
-            version: new_version,
-            device_id: self.device_id(),
-            deleted: false,
-            synced_hash: synced,
-        };
-        db.upsert_entry(folder_id, &entry)?;
-        db.add_journal(folder_id, path, "restore", Some(&v.file_hash))?;
-        db.add_event(
-            Some(folder_id),
-            "restore",
-            &format!("히스토리 복원: {path} (v{})", v.version),
-        )?;
-        drop(db);
-        drop(_guard);
-        self.bump_epoch();
-        if folder.read_only {
-            self.note_readonly_changes(&folder, &[path.to_string()]);
-        }
-        Ok(entry)
-    }
-
-    /// Restore a trashed file to its original path (new local change to sync).
-    pub async fn restore_trash(&self, trash_id: i64) -> Result<Entry> {
-        let rec = {
-            let db = self.inner.db.lock().unwrap();
-            db.get_trash(trash_id)?
-                .ok_or_else(|| TideError::NotFound(format!("trash {trash_id}")))?
-        };
-        let folder = self.require_folder(&rec.folder_id)?;
-        tide_core::paths::validate_rel_path(&rec.orig_path)?;
-        let root = PathBuf::from(&folder.path);
-        let blob = self.inner.trash_dir.join(&rec.blob_name);
-        if !blob.is_file() {
-            return Err(TideError::Corrupt("trash blob missing".into()));
-        }
-        let _guard = self.lock_scan(&rec.folder_id).await;
-        let target = crate::util::safe_target_path(&root, &rec.orig_path)?;
-        if target.exists() {
-            return Err(TideError::input(
-                "원래 경로에 이미 파일이 있습니다 (먼저 다른 이름으로 옮기세요)",
-            ));
-        }
-        match std::fs::rename(&blob, &target) {
-            Ok(()) => {}
-            Err(_) => {
-                std::fs::copy(&blob, &target)?;
-                std::fs::remove_file(&blob)?;
-            }
-        }
-        // Ensure manifest exists for the content.
-        let store = self.chunk_store(&rec.folder_id);
-        let mtime = crate::util::path_mtime_ms(&target);
-        let manifest = match self.inner.db.lock().unwrap().get_manifest(&rec.file_hash)? {
-            Some(m) => m,
-            None => {
-                let m = chunker::scan_file(
-                    &target,
-                    folder.chunk_size as usize,
-                    Some((&store, &folder.folder_key)),
-                )?;
-                let db = self.inner.db.lock().unwrap();
-                db.put_manifest(&m)?;
-                m
-            }
-        };
-        let db = self.inner.db.lock().unwrap();
-        let old = db.get_entry(&rec.folder_id, &rec.orig_path)?;
-        let new_version = old.as_ref().map(|e| e.version + 1).unwrap_or(1);
-        let synced = old.as_ref().and_then(|e| e.synced_hash.clone());
-        let entry = Entry {
-            path: rec.orig_path.clone(),
-            file_hash: manifest.file_hash.clone(),
-            size: manifest.size,
-            mtime_ms: mtime,
-            version: new_version,
-            device_id: self.device_id(),
-            deleted: false,
-            synced_hash: synced,
-        };
-        db.upsert_entry(&rec.folder_id, &entry)?;
-        db.remove_trash(trash_id)?;
-        db.add_journal(
-            &rec.folder_id,
-            &rec.orig_path,
-            "trash_restore",
-            Some(&manifest.file_hash),
-        )?;
-        db.add_event(
-            Some(&rec.folder_id),
-            "trash_restored",
-            &format!("휴지통에서 복원: {}", rec.orig_path),
-        )?;
-        drop(db);
-        drop(_guard);
-        self.bump_epoch();
-        if folder.read_only {
-            self.note_readonly_changes(&folder, std::slice::from_ref(&rec.orig_path));
-        }
-        Ok(entry)
     }
 
     fn purge_expired_trash(&self) {
@@ -1235,8 +1208,10 @@ impl Node {
     }
 
     pub fn remove_peer(&self, device_id: &str) -> Result<()> {
-        self.inner.db.lock().unwrap().remove_peer(device_id)?;
-        self.add_event(None, "peer_removed", "피어 제거");
+        let db = self.inner.db.lock().unwrap();
+        db.remove_peer(device_id)?;
+        self.inner.sessions.lock().unwrap().remove(device_id);
+        let _ = db.add_event(None, "peer_removed", "피어 제거");
         Ok(())
     }
 
@@ -1279,84 +1254,38 @@ impl Node {
     // ---------- sessions ----------
 
     pub fn send_to_peer(&self, device_id: &str, wire: Wire) -> bool {
-        let tx = {
-            let sessions = self.inner.sessions.lock().unwrap();
-            sessions.get(device_id).map(|s| s.cmd_tx.clone())
-        };
-        match tx {
-            Some(tx) => tx.try_send(SessionCmd::SendWire(wire)).is_ok(),
-            None => false,
-        }
+        self.inner
+            .sessions
+            .lock()
+            .unwrap()
+            .get(device_id)
+            .is_some_and(|s| s.io.tx.try_send(wire).is_ok())
     }
 
     pub fn broadcast_wire(&self, wire: Wire) {
-        let txs: Vec<mpsc::Sender<SessionCmd>> = {
-            let sessions = self.inner.sessions.lock().unwrap();
-            sessions.values().map(|s| s.cmd_tx.clone()).collect()
-        };
-        for tx in txs {
-            let _ = tx.try_send(SessionCmd::SendWire(wire.clone()));
+        for session in self.inner.sessions.lock().unwrap().values() {
+            let _ = session.io.tx.try_send(wire.clone());
         }
     }
 
-    /// Send a request frame to any connected peer session and wait for its
-    /// response. Responses are routed back by that session's reader task via
-    /// the node-wide pending map, so the peer's main loop can be busy while it
-    /// still serves chunk requests (and vice versa).
+    /// Request a chunk through a peer's reader and writer, independently of
+    /// the peer's sync loop (which can itself be awaiting a download).
     pub(crate) async fn request_from_peer(
         &self,
         peer_id: &str,
         timeout_ms: u64,
         build: impl FnOnce(u64) -> Wire,
     ) -> Result<Wire> {
-        let wire_tx = {
-            let sessions = self.inner.sessions.lock().unwrap();
-            sessions.get(peer_id).map(|s| s.write_tx.clone())
-        };
-        let Some(wire_tx) = wire_tx else {
-            return Err(TideError::protocol("peer session is not connected"));
-        };
-        let req_id = self.inner.req_seq.fetch_add(1, Ordering::SeqCst) + 1;
-        let (tx, rx) = oneshot::channel();
-        self.inner
-            .pending_requests
+        let io = self
+            .inner
+            .sessions
             .lock()
             .unwrap()
-            .insert(req_id, (peer_id.to_string(), tx));
-        // Removes the pending entry if this future is dropped or returns
-        // without a response (task abort, timeout, send failure).
-        struct PendingGuard<'a> {
-            node: &'a Node,
-            req_id: u64,
-        }
-        impl Drop for PendingGuard<'_> {
-            fn drop(&mut self) {
-                self.node
-                    .inner
-                    .pending_requests
-                    .lock()
-                    .unwrap()
-                    .remove(&self.req_id);
-            }
-        }
-        let _guard = PendingGuard { node: self, req_id };
-        if wire_tx.send(build(req_id)).await.is_err() {
-            return Err(TideError::protocol("session writer closed"));
-        }
-        match tokio::time::timeout(Duration::from_millis(timeout_ms.max(1)), rx).await {
-            Ok(Ok(w)) => Ok(w),
-            Ok(Err(_)) => Err(TideError::protocol(
-                "session closed while waiting for response",
-            )),
-            Err(_) => Err(TideError::protocol("request timed out")),
-        }
-    }
-
-    /// Wake (fail) all cross-session requests waiting on `peer_id` so a
-    /// parallel download drops a disconnected peer immediately.
-    pub(crate) fn fail_pending_requests_for(&self, peer_id: &str) {
-        let mut map = self.inner.pending_requests.lock().unwrap();
-        map.retain(|_, (pid, _)| pid != peer_id);
+            .get(peer_id)
+            .map(|s| s.io.clone())
+            .ok_or_else(|| TideError::protocol("peer session is not connected"))?;
+        io.request_with_timeout(Duration::from_millis(timeout_ms.max(1)), build)
+            .await
     }
 
     /// Connected peers that share `folder_id`: the initiator first, then the
@@ -1417,19 +1346,28 @@ impl Node {
     /// Register a session; duplicates resolved deterministically via the
     /// canonical rule (dialer_id < responder_id).
     pub(crate) fn register_session(&self, entry: SessionRegistryEntry) -> bool {
+        let db = self.inner.db.lock().unwrap();
+        if !db
+            .still_shares(&entry.peer_id, &entry.shared_folders)
+            .unwrap_or(false)
+        {
+            return false;
+        }
         let mut sessions = self.inner.sessions.lock().unwrap();
         if let Some(existing) = sessions.get(&entry.peer_id) {
             if existing.conn_id == entry.conn_id {
                 return true;
             }
-            match (existing.canonical, entry.canonical) {
-                (true, false) => return false,
-                (false, true) => {
-                    let _ = existing.cmd_tx.try_send(SessionCmd::Shutdown);
-                }
-                _ => {
-                    let _ = existing.cmd_tx.try_send(SessionCmd::Shutdown);
-                }
+            // An invitation can expand an existing connection's folder
+            // set. Prefer that session before breaking ties by direction.
+            if existing.canonical
+                && !entry.canonical
+                && entry
+                    .shared_folders
+                    .iter()
+                    .all(|id| existing.shared_folders.contains(id))
+            {
+                return false;
             }
         }
         sessions.insert(entry.peer_id.clone(), entry);
@@ -1459,48 +1397,48 @@ impl Node {
 
     // ---------- write requests (read-only sharing) ----------
 
-    pub(crate) fn note_readonly_changes(&self, folder: &Folder, paths: &[String]) {
-        if !folder.read_only || paths.is_empty() {
-            return;
+    /// Queue approvals in the same transaction as the local edits. The
+    /// session cursor delivers these even if no peer is currently online.
+    pub(crate) fn note_readonly_changes(
+        &self,
+        db: &Db,
+        folder: &Folder,
+        paths: &[String],
+    ) -> Result<()> {
+        if !folder.read_only
+            || paths.is_empty()
+            || !db.get_folder(&folder.id)?.is_some_and(|f| f.read_only)
+        {
+            return Ok(());
         }
-        let pending = {
-            let db = self.inner.db.lock().unwrap();
-            db.list_write_requests(Some(&folder.id), Some("pending"))
-                .unwrap_or_default()
-        };
+        let device_id = self.device_id();
+        let mut pending: HashSet<_> = db
+            .list_write_requests(Some(&folder.id), Some("pending"))?
+            .into_iter()
+            .filter(|w| w.device_id == device_id)
+            .map(|w| w.path)
+            .collect();
         for path in paths {
-            if pending.iter().any(|w| w.path == *path) {
+            if !pending.insert(path.clone()) {
                 continue;
             }
-            let id = random_hex(8);
-            let req = WriteRequest {
-                id: id.clone(),
+            db.insert_write_request(&WriteRequest {
+                id: random_hex(8),
                 folder_id: folder.id.clone(),
-                device_id: self.device_id(),
+                device_id: device_id.clone(),
                 device_name: self.device_name(),
                 path: path.clone(),
                 state: "pending".to_string(),
                 created_at: now_ms(),
                 decided_at: None,
-            };
-            {
-                let db = self.inner.db.lock().unwrap();
-                let _ = db.insert_write_request(&req);
-                let _ = db.add_event(
-                    Some(&folder.id),
-                    "write_request",
-                    &format!("읽기전용 폴더 쓰기 승인 요청: {path}"),
-                );
-            }
-            self.broadcast_wire(Wire::WriteRequest(tide_net::protocol::WireWriteRequest {
-                id,
-                folder_id: folder.id.clone(),
-                path: path.clone(),
-                device_id: self.device_id(),
-                device_name: self.device_name(),
-                ts: now_secs(),
-            }));
+            })?;
+            db.add_event(
+                Some(&folder.id),
+                "write_request",
+                &format!("읽기전용 폴더 쓰기 승인 요청: {path}"),
+            )?;
         }
+        Ok(())
     }
 
     pub fn list_write_requests(
@@ -1530,17 +1468,32 @@ impl Node {
         }
         let req = {
             let db = self.inner.db.lock().unwrap();
-            let req = db
-                .get_write_request(req_id)?
-                .ok_or_else(|| TideError::NotFound(format!("write request {req_id}")))?;
+            let tx = db.conn().unchecked_transaction()?;
+            let get = || {
+                db.get_write_request(req_id)?
+                    .ok_or_else(|| TideError::NotFound(format!("write request {req_id}")))
+            };
+            let req = get()?;
             if req.folder_id != folder_id {
                 return Err(TideError::input("request belongs to another folder"));
             }
-            db.set_write_request_state(req_id, if approve { "approved" } else { "rejected" })?;
+            let decision = if approve { "approved" } else { "rejected" };
+            if req.state == decision {
+                return Ok(req);
+            }
+            if req.state != "pending"
+                || db.folder_peer_access(folder_id, &req.device_id)? != Some(true)
+            {
+                return Err(TideError::input(
+                    "no pending request for this read-only peer",
+                ));
+            }
+            db.set_write_request_state(req_id, decision)?;
             if approve {
                 db.set_folder_peer_read_only(folder_id, &req.device_id, false)?;
+                db.approve_pending_writes(folder_id, &req.device_id)?;
             }
-            let _ = db.add_event(
+            db.add_event(
                 Some(folder_id),
                 if approve {
                     "write_approved"
@@ -1553,17 +1506,11 @@ impl Node {
                     req.path,
                     req.device_name
                 ),
-            );
-            req
+            )?;
+            let updated = get()?;
+            tx.commit()?;
+            updated
         };
-        self.send_to_peer(
-            &req.device_id,
-            Wire::WriteDecision(tide_net::protocol::WireWriteDecision {
-                id: req_id.to_string(),
-                folder_id: folder_id.to_string(),
-                approved: approve,
-            }),
-        );
         self.bump_epoch();
         Ok(req)
     }
@@ -1580,7 +1527,11 @@ impl Node {
                 .map(|f| {
                     let (files, tombstones) = db.count_entries(&f.id).unwrap_or((0, 0));
                     let peers = db.list_folder_peers(&f.id).unwrap_or_default();
-                    let pending_mass_delete = read_mass_delete_hold(&db, &f.id);
+                    let pending_mass_delete =
+                        read_mass_delete_hold(&db, &f.id).unwrap_or_else(|e| {
+                            tracing::warn!(folder = %f.id, "cannot read deletion hold: {e}");
+                            None
+                        });
                     FolderStatus {
                         id: f.id.clone(),
                         name: f.name,
@@ -1594,6 +1545,11 @@ impl Node {
                         created_at: f.created_at,
                         chunk_size: f.chunk_size,
                         peers,
+                        pending_join: db
+                            .get_meta(&format!("pending_join:{}", f.id))
+                            .ok()
+                            .flatten()
+                            .is_some(),
                         pending_mass_delete,
                     }
                 })
@@ -1659,6 +1615,11 @@ impl Node {
                 chunks_received: s.chunks_received.load(Ordering::SeqCst),
                 bytes_served: s.bytes_served.load(Ordering::SeqCst),
                 bytes_received: s.bytes_received.load(Ordering::SeqCst),
+                index_entries_sent: s.index_entries_sent.load(Ordering::Relaxed),
+                index_batches_sent: s.index_batches_sent.load(Ordering::Relaxed),
+                files_examined: s.files_examined.load(Ordering::Relaxed),
+                full_scans: s.full_scans.load(Ordering::Relaxed),
+                incremental_scans: s.incremental_scans.load(Ordering::Relaxed),
                 sessions_total: s.sessions_total.load(Ordering::SeqCst),
             },
             recent_events: events,
@@ -1675,19 +1636,11 @@ impl Node {
             return;
         }
         let mut watchers = self.inner.watchers.lock().unwrap();
-        if watchers.contains(&folder.id) {
+        if watchers.contains_key(&folder.id) {
             return;
         }
-        watchers.insert(folder.id.clone());
-        drop(watchers);
-        if let Err(e) = crate::watcher::spawn_folder_watcher(self, folder) {
-            self.inner.watchers.lock().unwrap().remove(&folder.id);
-            self.add_event(
-                Some(&folder.id),
-                "error",
-                &format!("파일 감시 시작 실패: {e}"),
-            );
-        }
+        let stop = crate::watcher::spawn_folder_watcher(self, folder);
+        watchers.insert(folder.id.clone(), stop);
     }
 }
 
@@ -1697,18 +1650,17 @@ impl Node {
 fn collect_existing_local_files(
     root: &Path,
     matcher: &tide_core::ignore::IgnoreMatcher,
-) -> Vec<String> {
+) -> Result<Vec<String>> {
     let mut out = Vec::new();
     let mut stack: Vec<(PathBuf, String)> = vec![(root.to_path_buf(), String::new())];
     while let Some((dir, rel_dir)) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in rd.flatten() {
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            let name = entry.file_name().to_string_lossy().to_string();
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            let ft = entry.file_type()?;
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| TideError::input("non-UTF-8 filename during join"))?;
             let rel = if rel_dir.is_empty() {
                 name
             } else {
@@ -1728,12 +1680,9 @@ fn collect_existing_local_files(
         }
     }
     out.sort();
-    out
+    Ok(out)
 }
 
-/// A1: rename every pre-existing local file to a unique `(충돌 - 기기명)` copy
-/// so that neither the local files nor the remote files are overwritten when
-/// the two sides meet at the original paths. Both sides end up with both sets.
 /// A1: undo [`preserve_existing_files`] after a refused join (orig path still free).
 /// Returns the pairs that could not be restored.
 fn restore_preserved_files(root: &Path, preserved: &[(String, String)]) -> Vec<(String, String)> {
@@ -1766,12 +1715,17 @@ fn preserve_existing_files(
         let exists = |cand: &str| root.join(cand).exists();
         let cname = tide_core::conflict::conflict_path_unique(rel, device_name, exists);
         let dst = root.join(&cname);
-        match std::fs::rename(&src, &dst) {
-            Ok(()) => {}
-            Err(_) => {
-                std::fs::copy(&src, &dst)?;
-                std::fs::remove_file(&src)?;
+        // Both names are in the same directory. A failed rename must not
+        // leave earlier files renamed or a partially copied destination.
+        if let Err(e) = std::fs::rename(&src, &dst) {
+            let leftover = restore_preserved_files(root, &moved);
+            if !leftover.is_empty() {
+                tracing::warn!(
+                    count = leftover.len(),
+                    "could not restore all original names after a failed join"
+                );
             }
+            return Err(e.into());
         }
         moved.push((rel.clone(), cname));
     }

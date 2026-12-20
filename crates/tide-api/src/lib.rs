@@ -105,6 +105,7 @@ pub fn router(node: Node, api_token: Option<String>) -> Router {
         .route("/folders/:id", get(get_folder).delete(remove_folder))
         .route("/folders/:id/files", get(list_files))
         .route("/folders/:id/rescan", post(rescan_folder))
+        .route("/folders/:id/gc", post(collect_garbage))
         .route("/folders/:id/confirm-deletes", post(confirm_mass_delete))
         .route("/folders/:id/options", put(set_options))
         .route("/folders/:id/history", get(list_history))
@@ -201,14 +202,50 @@ async fn remove_folder(
     Ok(Json(json!({ "ok": true })))
 }
 
+#[derive(Deserialize)]
+struct FilesQuery {
+    limit: Option<usize>,
+    #[serde(default)]
+    after: String,
+    deleted: Option<bool>,
+}
+
+#[derive(serde::Serialize)]
+struct FilePage {
+    files: Vec<tide_core::db::Entry>,
+    tombstones: Vec<tide_core::db::Entry>,
+    next_after: Option<String>,
+}
+
 async fn list_files(
     State(s): State<AppState>,
     AxPath(id): AxPath<String>,
-) -> ApiResult<Json<Value>> {
-    let _ = s.node.require_folder(&id)?;
-    let files = s.node.list_files(&id)?;
-    let tombstones = s.node.list_tombstones(&id)?;
-    Ok(Json(json!({ "files": files, "tombstones": tombstones })))
+    Query(q): Query<FilesQuery>,
+) -> ApiResult<Json<FilePage>> {
+    // Keep the no-query v1 format. A single ordered DB query covers both
+    // arrays, and serialization does not allocate a duplicate JSON tree.
+    let (entries, next_after) = s.node.file_page(&id, &q.after, q.limit, q.deleted)?;
+    let (tombstones, files) = entries.into_iter().partition(|e| e.deleted);
+    Ok(Json(FilePage {
+        files,
+        tombstones,
+        next_after,
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GcRequest {
+    #[serde(default)]
+    apply: bool,
+}
+
+async fn collect_garbage(
+    State(s): State<AppState>,
+    AxPath(id): AxPath<String>,
+    Json(request): Json<GcRequest>,
+) -> ApiResult<Json<tide_node::GcReport>> {
+    Ok(Json(s.node.collect_garbage(&id, request.apply).await?))
 }
 
 async fn rescan_folder(
@@ -231,11 +268,26 @@ struct RescanReq {
     allow_mass_delete: bool,
 }
 
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct ConfirmReq {
+    revision: Option<String>,
+}
+
 async fn confirm_mass_delete(
     State(s): State<AppState>,
     AxPath(id): AxPath<String>,
+    body: axum::body::Bytes,
 ) -> ApiResult<Json<Value>> {
-    let stats = s.node.confirm_mass_delete(&id).await?;
+    // Older clients send an empty POST. A malformed nonempty body must
+    // never be interpreted as an approval of the latest preview.
+    let req = if body.is_empty() {
+        ConfirmReq::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|e| TideError::input(format!("잘못된 삭제 승인 요청: {e}")))?
+    };
+    let stats = s.node.confirm_mass_delete_at(&id, req.revision).await?;
     Ok(Json(json!({
         "ok": true,
         "removed": stats.removed, "held_deletions": stats.held_deletions
@@ -370,7 +422,8 @@ async fn accept_invite(
         )
         .await?;
     Ok(Json(json!({
-        "id": f.id, "name": f.name, "path": f.path, "role": f.role, "read_only": f.read_only
+        "id": f.id, "name": f.name, "path": f.path, "role": f.role,
+        "read_only": f.read_only, "pending_join": s.node.join_pending(&f.id)?
     })))
 }
 

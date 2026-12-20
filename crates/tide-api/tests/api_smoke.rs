@@ -240,3 +240,220 @@ async fn rest_api_end_to_end() {
     a.stop().await;
     b.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn gc_is_preview_first_and_only_reclaims_unreferenced_chunks() {
+    use tide_core::{chunker, db::Db};
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    let files = tmp.path().join("docs");
+    let mut config = cfg(&data, "gc", free_port());
+    config.watch = false;
+    config.history_limit = 1;
+    let handle = Node::start(config).await.unwrap();
+    let node = &handle.node;
+    let folder = node.add_folder(&files, None).await.unwrap();
+    let id = &folder.id;
+    for bytes in ["discarded", "history", "current"] {
+        std::fs::write(files.join("note"), bytes).unwrap();
+        node.rescan_folder(id).await.unwrap();
+    }
+    let manifest = |s: &str| chunker::manifest_from_bytes(s.as_bytes(), 16 * 1024);
+    let store = node.chunk_store(id);
+    let db = Db::open(&data.join("tide.db")).unwrap();
+    let trash = manifest("trash");
+    db.put_manifest(&trash).unwrap();
+    db.add_trash(id, "deleted", "trash.blob", 5, &trash.file_hash, "test")
+        .unwrap();
+    db.put_partial(
+        id,
+        "part",
+        &serde_json::to_string(&manifest("partial")).unwrap(),
+    )
+    .unwrap();
+    for s in ["trash", "partial", "recent"] {
+        store
+            .put_plaintext(&manifest(s).chunks[0], s.as_bytes(), &folder.folder_key)
+            .unwrap();
+    }
+    let blob = |s: &str| {
+        let hash = manifest(s).chunks.remove(0);
+        store.root().join(&hash[..2]).join(hash)
+    };
+    for name in ["discarded", "history", "current", "trash", "partial"] {
+        std::fs::File::options()
+            .write(true)
+            .open(blob(name))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(86400))
+            .unwrap();
+    }
+    let unknown = blob("discarded").with_extension("notes");
+    std::fs::write(&unknown, b"untouched").unwrap();
+    let server = tide_api::serve(node.clone(), "127.0.0.1:0", None)
+        .await
+        .unwrap();
+    let collect = |body: &str| {
+        tide_api::http_json(
+            server.addr,
+            "POST",
+            &format!("/api/folders/{id}/gc"),
+            Some(body),
+            None,
+        )
+        .unwrap()
+    };
+    let (code, body) = collect("{}");
+    assert_eq!(code, 200);
+    let preview: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(preview["dry_run"], true);
+    assert_eq!(preview["eligible_chunks"], 1);
+    assert_eq!(
+        preview["eligible_bytes"],
+        blob("discarded").metadata().unwrap().len()
+    );
+    assert_eq!(preview["removed_chunks"], 0);
+    assert!(blob("discarded").exists());
+    let apply = r#"{"apply":true}"#;
+    db.put_partial(id, "broken", "bad json").unwrap();
+    assert_ne!(
+        collect(apply).0,
+        200,
+        "incomplete mark set must abort the operation"
+    );
+    assert!(blob("discarded").exists());
+    db.delete_partial(id, "broken").unwrap();
+    db.conn()
+        .execute(
+            "DELETE FROM manifests WHERE file_hash=?1",
+            [&trash.file_hash],
+        )
+        .unwrap();
+    assert_ne!(collect(apply).0, 200);
+    assert!(blob("discarded").exists());
+    db.put_manifest(&trash).unwrap();
+    let (code, body) = collect(apply);
+    assert_eq!(code, 200);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()["removed_chunks"],
+        1
+    );
+    assert!(!blob("discarded").exists());
+    assert!(unknown.exists());
+    for name in ["history", "current", "trash", "partial", "recent"] {
+        assert!(blob(name).is_file(), "{name} must remain");
+    }
+    let version = node.list_history(id, "note").unwrap()[0].id;
+    node.restore_version(id, "note", version).await.unwrap();
+    assert_eq!(std::fs::read(files.join("note")).unwrap(), b"history");
+    server.task.abort();
+    handle.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delete_confirmation_rejects_invalid_payloads_and_stale_previews() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("docs");
+    let mut config = cfg(&tmp.path().join("node"), "api", free_port());
+    config.watch = false;
+    let h = Node::start(config).await.unwrap();
+    let server = tide_api::serve(h.node.clone(), "127.0.0.1:0", None)
+        .await
+        .unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    for i in 0..4 {
+        std::fs::write(dir.join(i.to_string()), i.to_string()).unwrap();
+    }
+    let f = h.node.add_folder(&dir, None).await.unwrap();
+    let endpoint = format!("/api/folders/{}/confirm-deletes", f.id);
+    let post = |body: &str| {
+        tide_api::http_json(server.addr, "POST", &endpoint, Some(body), None)
+            .unwrap()
+            .0
+    };
+    for i in 0..3 {
+        std::fs::remove_file(dir.join(i.to_string())).unwrap();
+    }
+    let preview = || {
+        let pending = h
+            .node
+            .status()
+            .folders
+            .remove(0)
+            .pending_mass_delete
+            .unwrap();
+        serde_json::json!({"revision":pending.revision}).to_string()
+    };
+    assert_eq!(h.node.rescan_folder(&f.id).await.unwrap().held_deletions, 3);
+    let original = preview();
+    for body in [r#"{"revision":42}"#, r#"{"revison":"typo"}"#, "invalid"] {
+        assert_eq!(post(body), 400, "accepted {body}");
+        assert!(h.node.list_tombstones(&f.id).unwrap().is_empty());
+    }
+    for i in 0..2 {
+        std::fs::write(dir.join(i.to_string()), i.to_string()).unwrap();
+    }
+    // A partially remounted folder must not silently confirm the remainder.
+    assert_eq!(h.node.rescan_folder(&f.id).await.unwrap().held_deletions, 1);
+    assert_eq!(post(&original), 400);
+    assert!(h.node.list_tombstones(&f.id).unwrap().is_empty());
+    let current = preview();
+    assert_eq!(post(&current), 200);
+    assert_eq!(h.node.list_tombstones(&f.id).unwrap().len(), 1);
+    assert_eq!(post(&current), 400);
+    server.task.abort();
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn file_pages_continue_after_a_removed_cursor_without_skips() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("docs");
+    let mut config = cfg(&tmp.path().join("node"), "page", free_port());
+    config.watch = false;
+    let h = Node::start(config).await.unwrap();
+    let server = tide_api::serve(h.node.clone(), "127.0.0.1:0", None)
+        .await
+        .unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in ["a", "b", "c", "d", "한글"] {
+        std::fs::write(dir.join(name), name).unwrap();
+    }
+    let f = h.node.add_folder(&dir, None).await.unwrap();
+    let get = |query: &str| {
+        let (code, body) = tide_api::http_json(
+            server.addr,
+            "GET",
+            &format!("/api/folders/{}/files{query}", f.id),
+            None,
+            None,
+        )
+        .unwrap();
+        (
+            code,
+            serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+        )
+    };
+    let (_, first) = get("?limit=2&deleted=false");
+    assert_eq!(first["files"].as_array().unwrap().len(), 2);
+    assert_eq!(first["next_after"], "b");
+    std::fs::remove_file(dir.join("b")).unwrap();
+    std::fs::write(dir.join("aa"), b"before cursor").unwrap();
+    h.node.rescan_folder(&f.id).await.unwrap();
+    let (_, second) = get("?limit=2&after=b&deleted=false");
+    assert_eq!(second["files"][0]["path"], "c");
+    assert_eq!(second["next_after"], "d");
+    let (_, last) = get("?limit=2&after=d&deleted=false");
+    assert_eq!(last["files"][0]["path"], "한글");
+    assert!(last["next_after"].is_null());
+    let (_, deleted) = get("?limit=3&deleted=true");
+    assert_eq!(deleted["tombstones"][0]["path"], "b");
+    assert!(deleted["files"].as_array().unwrap().is_empty());
+    assert_eq!(get("?limit=0").0, 400);
+    assert_eq!(get("?limit=1001").0, 400);
+    let (_, legacy) = get("");
+    assert_eq!(legacy["files"].as_array().unwrap().len(), 5);
+    assert_eq!(legacy["tombstones"].as_array().unwrap().len(), 1);
+    server.task.abort();
+    h.stop().await;
+}

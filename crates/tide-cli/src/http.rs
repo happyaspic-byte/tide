@@ -73,54 +73,117 @@ pub fn request(
     parse_response(&buf)
 }
 
+fn split_at_marker<'a>(bytes: &'a [u8], marker: &[u8]) -> Result<(&'a [u8], &'a [u8])> {
+    let index = bytes
+        .windows(marker.len())
+        .position(|s| s == marker)
+        .ok_or_else(|| anyhow!("불완전한 HTTP 응답"))?;
+    Ok((&bytes[..index], &bytes[index + marker.len()..]))
+}
+
 fn parse_response(buf: &[u8]) -> Result<Value> {
-    let text = String::from_utf8_lossy(buf);
-    let (head, body) = text
-        .split_once("\r\n\r\n")
-        .ok_or_else(|| anyhow!("잘못된 HTTP 응답"))?;
+    let (head, body) = split_at_marker(buf, b"\r\n\r\n")?;
+    let head = std::str::from_utf8(head).context("잘못된 HTTP 헤더")?;
     let status = head
         .lines()
         .next()
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|c| c.parse::<u16>().ok())
         .ok_or_else(|| anyhow!("HTTP 상태 코드를 읽을 수 없습니다"))?;
-    let is_chunked = head.lines().any(|l| {
-        l.to_ascii_lowercase().starts_with("transfer-encoding:")
-            && l.to_ascii_lowercase().contains("chunked")
-    });
-    let body = if is_chunked {
-        decode_chunked(body)?
-    } else {
-        body.to_string()
+    let header = |name: &str| {
+        head.lines()
+            .filter_map(|l| l.split_once(':'))
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.trim())
     };
-    let json: Value = serde_json::from_str(&body).unwrap_or(Value::String(body));
-    if status >= 400 {
+    // Chunk lengths count octets. A Korean character can cross a boundary;
+    // decoding must happen after reassembly.
+    let decoded;
+    let body = if header("transfer-encoding").is_some_and(|s| {
+        s.split(',')
+            .any(|v| v.trim().eq_ignore_ascii_case("chunked"))
+    }) {
+        decoded = decode_chunked(body)?;
+        decoded.as_slice()
+    } else {
+        if let Some(length) = header("content-length") {
+            if length.parse::<usize>()? != body.len() {
+                bail!("HTTP 응답 길이가 일치하지 않습니다");
+            }
+        }
+        body
+    };
+    if !(200..300).contains(&status) {
+        let json = serde_json::from_slice::<Value>(body).ok();
         let msg = json
-            .get("error")
-            .and_then(|e| e.get("message"))
-            .and_then(|m| m.as_str())
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| json.to_string());
+            .as_ref()
+            .and_then(|v| v["error"]["message"].as_str())
+            .map(str::to_owned)
+            .unwrap_or_else(|| String::from_utf8_lossy(body).into_owned());
         bail!("API 오류 (HTTP {status}): {msg}");
     }
-    Ok(json)
+    if status == 204 && body.is_empty() {
+        return Ok(Value::Null);
+    }
+    serde_json::from_slice(body).context("API 응답이 올바른 JSON이 아닙니다")
 }
 
-fn decode_chunked(body: &str) -> Result<String> {
-    let mut out = String::new();
-    let mut rest = body;
-    while let Some((len_line, after)) = rest.split_once("\r\n") {
-        let len = usize::from_str_radix(len_line.trim().split(';').next().unwrap_or("0"), 16)
-            .map_err(|_| anyhow!("chunked 응답 해석 실패"))?;
+fn decode_chunked(mut rest: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let (line, after) = split_at_marker(rest, b"\r\n")?;
+        let size = std::str::from_utf8(line)?
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let len = usize::from_str_radix(size, 16).context("잘못된 HTTP 청크 길이")?;
         if len == 0 {
-            break;
+            // A zero chunk is followed by optional trailers and an empty line.
+            let mut trailers = after;
+            loop {
+                let (line, more) = split_at_marker(trailers, b"\r\n")?;
+                if line.is_empty() {
+                    return Ok(out);
+                }
+                trailers = more;
+            }
         }
-        if after.len() < len {
-            out.push_str(after);
-            break;
-        }
-        out.push_str(&after[..len]);
-        rest = after[len..].strip_prefix("\r\n").unwrap_or(&after[len..]);
+        let (data, tail) = after
+            .split_at_checked(len)
+            .ok_or_else(|| anyhow!("불완전한 HTTP 청크"))?;
+        rest = tail
+            .strip_prefix(b"\r\n")
+            .ok_or_else(|| anyhow!("HTTP 청크 구분자가 없습니다"))?;
+        out.extend_from_slice(data);
     }
-    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unicode_can_span_http_chunks() {
+        let bytes = r#"{"name":"문서"}"#.as_bytes();
+        let mut wire = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        for part in bytes.chunks(5) {
+            wire.extend_from_slice(format!("{:x}\r\n", part.len()).as_bytes());
+            wire.extend_from_slice(part);
+            wire.extend_from_slice(b"\r\n");
+        }
+        wire.extend_from_slice(b"0\r\n\r\n");
+        assert_eq!(parse_response(&wire).unwrap()["name"], "문서");
+    }
+
+    #[test]
+    fn incomplete_api_responses_are_errors() {
+        for body in [
+            "Transfer-Encoding: chunked\r\n\r\n4\r\n{}",
+            "Content-Length: 8\r\n\r\n{}",
+            "Content-Length: 3\r\n\r\n{..",
+        ] {
+            assert!(parse_response(format!("HTTP/1.1 200 OK\r\n{body}").as_bytes()).is_err());
+        }
+    }
 }

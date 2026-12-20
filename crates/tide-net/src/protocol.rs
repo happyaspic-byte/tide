@@ -197,7 +197,7 @@ pub enum Wire {
     HelloReject {
         reason: String,
     },
-    /// Full index exchange for one folder.
+    /// A batch of upserts and tombstones. Absence from a batch never means deletion.
     Entries {
         folder_id: String,
         entries: Vec<EntryWire>,

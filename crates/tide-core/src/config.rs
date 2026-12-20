@@ -51,6 +51,8 @@ pub struct NodeConfig {
     pub history_limit: u32,
     /// Days deleted files stay in the trash before expiry.
     pub trash_retention_days: u32,
+    /// Zero disables automatic cleanup. Positive values also run it at startup.
+    pub gc_interval_hours: u32,
     /// Sync loop tick (ms) — how often changes are exchanged with a peer.
     pub sync_tick_ms: u64,
     /// How often known peers are dialed (ms).
@@ -99,6 +101,7 @@ impl Default for NodeConfig {
             chunk_size: DEFAULT_CHUNK_SIZE,
             history_limit: 10,
             trash_retention_days: 30,
+            gc_interval_hours: 0,
             sync_tick_ms: 500,
             dial_interval_ms: 1000,
             tailscale_discovery: true,

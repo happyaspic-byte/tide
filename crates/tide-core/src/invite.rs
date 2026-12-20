@@ -9,6 +9,8 @@
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
+use chacha20poly1305::aead::{Aead, AeadCore, KeyInit, OsRng, Payload};
+use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use serde::{Deserialize, Serialize};
 
 use crate::crypto::FolderKey;
@@ -38,6 +40,54 @@ pub struct InvitePayload {
 }
 
 impl InvitePayload {
+    // Local persistence only. Use a domain-separated key and a fresh
+    // extended nonce. The device seed and plaintext claim never enter SQLite.
+    fn pending_cipher(device: &Identity) -> XChaCha20Poly1305 {
+        let key = blake3::derive_key("tide local pending invitation v1", &device.seed());
+        XChaCha20Poly1305::new(&key.into())
+    }
+
+    /// Save a pending join across restarts, bound to this device and folder.
+    pub fn seal_pending(&self, device: &Identity) -> Result<String> {
+        let nonce = XChaCha20Poly1305::generate_nonce(&mut OsRng);
+        let data = serde_json::to_vec(self)?;
+        let mut stored = nonce.to_vec();
+        stored.extend(
+            Self::pending_cipher(device)
+                .encrypt(
+                    &nonce,
+                    Payload {
+                        msg: &data,
+                        aad: self.folder_id.as_bytes(),
+                    },
+                )
+                .map_err(|_| TideError::crypto("could not save pending invitation"))?,
+        );
+        Ok(URL_SAFE_NO_PAD.encode(stored))
+    }
+
+    /// Read local state only. The original signed invitation still needs
+    /// verification against the current time before retrying the handshake.
+    pub fn open_pending(value: &str, device: &Identity, folder_id: &str) -> Result<Self> {
+        let invalid = || TideError::corrupt("invalid pending invitation");
+        let bytes = URL_SAFE_NO_PAD.decode(value).map_err(|_| invalid())?;
+        let (nonce, ciphertext) = bytes.split_at_checked(24).ok_or_else(invalid)?;
+        let plain = Self::pending_cipher(device)
+            .decrypt(
+                XNonce::from_slice(nonce),
+                Payload {
+                    msg: ciphertext,
+                    aad: folder_id.as_bytes(),
+                },
+            )
+            .map_err(|_| invalid())?;
+        let p: Self = serde_json::from_slice(&plain).map_err(|_| invalid())?;
+        if p.folder_id != folder_id {
+            return Err(invalid());
+        }
+        Ok(p)
+    }
+
     /// Canonical byte string that is signed (everything except `sig`).
     pub fn canonical(&self) -> String {
         format!(
@@ -83,6 +133,14 @@ impl InvitePayload {
 
     /// Verify signature and expiry at `now_secs`, returning the folder key.
     pub fn verify_at(&self, now_secs: i64) -> Result<FolderKey> {
+        // The id is also a single directory component in the local
+        // chunk store. Validate its format before any registration.
+        if self.folder_id.is_empty()
+            || self.folder_id.len() > 64
+            || !self.folder_id.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(TideError::Invite("invalid folder identifier".into()));
+        }
         self.verify_signature()?;
         if let Some(exp) = self.expires_at {
             if now_secs > exp {
@@ -144,6 +202,30 @@ mod tests {
         };
         p.sign(identity);
         p
+    }
+
+    #[test]
+    fn folder_identifier_is_a_single_bounded_hex_component() {
+        let identity = Identity::generate();
+        let mut p = sample(&identity, None);
+        for id in ["", "two/parts", "two parts", "한글", &"a".repeat(65)] {
+            p.folder_id = id.to_string();
+            p.sign(&identity);
+            assert!(InvitePayload::parse(&p.encode(), now_secs()).is_err());
+        }
+    }
+
+    #[test]
+    fn pending_invitation_is_local_to_one_device_and_folder() {
+        let id = Identity::generate();
+        let p = sample(&Identity::generate(), None);
+        let stored = p.seal_pending(&id).unwrap();
+        assert_ne!(stored, p.seal_pending(&id).unwrap());
+        assert!(!stored.contains(&p.token));
+        assert_eq!(InvitePayload::open_pending(&stored, &id, "f1").unwrap(), p);
+        assert!(InvitePayload::open_pending(&stored, &Identity::generate(), "f1").is_err());
+        assert!(InvitePayload::open_pending(&stored, &id, "not-the-same-folder").is_err());
+        assert!(InvitePayload::open_pending("short", &id, "f1").is_err());
     }
 
     #[test]
