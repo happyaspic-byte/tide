@@ -37,6 +37,8 @@ Resilio의 토렌트식 청크 전송 개념을 따르되, BitTorrent 프로토�
 
 ## 2. 빌드
 
+Windows 10·11 x64에서는 [Windows 시작 안내](docs/WINDOWS.md)에 따라 실행 파일과 시작 스크립트를 같은 폴더에 두고 사용한다.
+
 Rust stable 1.89 이상과 C 컴파일러가 필요하다. TLS 클라이언트와 서버는 모두 `ring`을 사용하며 CMake가 필요 없다. 데이터 디렉터리 잠금에 표준 라이브러리의 `File::try_lock`을 쓰고, `rusqlite`는 SQLite를 함께 빌드한다.
 
 ```sh

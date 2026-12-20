@@ -142,3 +142,14 @@ python3 scripts/check_dashboard.py --chromium /usr/bin/chromium
 - [Docker 시험](../scripts/check_container.py)은 사전에 빌드한 로컬 이미지만 사용한다. 임시 내부 네트워크에 일반 사용자 `tide`로 두 컨테이너를 띄우고 호스트 포트를 열지 않는다. 기기별 관리 토큰을 매번 새로 만들어 컨테이너 환경 변수로 전달한다. 초대, 파일 전송, SIGTERM 종료 코드 0, 재시작 후 누락 변경 적용, 역방향 전송, GC 미리보기를 확인하고 시험 컨테이너·해당 볼륨·임시 네트워크를 제거했다. 이 환경은 첫 빌드에서 호스트 CA가 필요해 `docker build`에 `--secret id=cargo_ca,src=/etc/ssl/certs/ca-certificates.crt`를 추가했다. 이후 BuildKit 캐시를 이용해 `docker build --network=none`으로 최종 이미지를 빌드했다. 로컬 이미지를 `docker save`로 내보내고 `docker load`로 다시 불러와 같은 시험을 통과했다.
 - 데이터 디렉터리와 사용자 폴더를 별도 Docker 볼륨에 둔 상태로 컨테이너를 종료해 제거했다. 두 볼륨을 새 컨테이너에 연결한 후 기존 기기 ID, 폴더 ID와 파일 내용을 확인하고 이전 컨테이너에서 생성한 파일 이력을 복원했다. 이 시험은 Docker의 로컬 볼륨을 사용했다. DSM 공유 폴더의 ACL은 확인하지 않았다.
 - [대시보드 시험](../scripts/check_dashboard.py)은 Python `playwright` 패키지와 Chromium이 필요하다. Playwright 관리 브라우저를 쓰면 `--chromium`을 생략한다. Playwright 1.62.0과 Chromium 156에서 50개 단위 페이지 이동, 삭제 기록 필터, 따옴표·한글이 있는 경로의 이력 복원, 청크 정리 미리보기·취소·실행, 폴더 제거 취소를 확인했다. 너비 320·390·1,280px에서 가로 넘침이 없었다. 실제 모바일 앱 테스트는 별도로 남아 있다.
+
+## Windows x64 실행 파일
+
+Linux에서 MinGW-w64와 Rust의 `x86_64-pc-windows-gnu` 대상으로 아래 명령을 실행했다.
+
+```sh
+rustup target add x86_64-pc-windows-gnu
+cargo build --release --locked --target x86_64-pc-windows-gnu -p tide-cli
+```
+
+Wine 10에서 [Windows 시작 파일](../scripts/Start-Tide.cmd)로 `tide.exe`를 실행하고 `tidectl.exe status`로 상태를 확인했다. 시험용 Tailscale 명령은 로컬 주소 `127.0.0.1`을 반환하도록 설정했다. Linux와 Windows 실행 파일이 각각 초대를 발급하는 두 경우 모두 한글 하위 경로의 파일을 복사하고 양쪽 수정과 1,100,000바이트 난수 파일 전송 결과를 바이트 단위로 비교했다. 실제 Windows의 NTFS, 방화벽과 Tailscale 연결은 별도 검증이 필요하다.
