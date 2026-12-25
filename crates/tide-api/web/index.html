@@ -5,115 +5,180 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>tide — 파일 동기화 관리</title>
 <style>
-  :root {
-    --bg: #0b1220; --panel: #111b2e; --panel2: #16233c; --line: #223355;
-    --text: #e8eef9; --muted: #8fa3c4; --accent: #4ea1ff; --accent2: #39d0a8;
-    --warn: #ffb547; --danger: #ff6b6b; --radius: 12px;
-  }
-  * { box-sizing: border-box; }
-  body { margin: 0; background: var(--bg); color: var(--text);
-    font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "Apple SD Gothic Neo", "Noto Sans KR", sans-serif; }
-  header { padding: 18px 24px; border-bottom: 1px solid var(--line); display: flex; flex-wrap: wrap; gap: 16px; align-items: center; justify-content: space-between; }
-  h1 { margin: 0; font-size: 20px; letter-spacing: .5px; }
-  h1 span { color: var(--accent); }
-  .dev { color: var(--muted); font-size: 13px; }
-  .dev b { color: var(--text); font-weight: 600; }
-  main { max-width: 1200px; margin: 0 auto; padding: 20px 24px 60px; display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 16px; }
-  section { grid-column: span 12; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 16px 18px; }
-  @media (min-width: 900px) { section.half { grid-column: span 6; } }
-  section h2 { margin: 0 0 12px; font-size: 15px; color: var(--muted); font-weight: 600; display: flex; justify-content: space-between; align-items: center; }
-  .badge { display: inline-block; padding: 1px 8px; border-radius: 99px; font-size: 12px; border: 1px solid var(--line); color: var(--muted); }
-  .badge.ok { color: var(--accent2); border-color: #1d5e4f; background: #0e2a24; }
-  .badge.warn { color: var(--warn); border-color: #5d4a1d; background: #2a2210; }
-  .badge.ro { color: var(--accent); border-color: #274a7a; background: #10203a; }
-  .stats { display: flex; flex-wrap: wrap; gap: 22px; }
-  .stat .n { font-size: 20px; font-weight: 700; }
-  .stat .l { color: var(--muted); font-size: 12px; }
-  .card { background: var(--panel2); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; margin-bottom: 10px; }
-  .card:last-child { margin-bottom: 0; }
-  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
-  .between { justify-content: space-between; }
-  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
-  .muted { color: var(--muted); }
-  .path { color: var(--muted); font-size: 12px; word-break: break-all; }
-  button { background: var(--accent); color: #06101f; border: 0; border-radius: 8px; padding: 6px 12px; font-weight: 600; cursor: pointer; font-size: 13px; }
-  button:hover { filter: brightness(1.08); }
-  button.ghost { background: transparent; color: var(--accent); border: 1px solid var(--line); font-weight: 500; }
-  button.danger { background: transparent; color: var(--danger); border: 1px solid #5a2a2a; font-weight: 500; }
-  button.ok { background: var(--accent2); }
-  button:disabled { opacity: .5; cursor: default; }
-  input[type=text] { background: #0c1628; border: 1px solid var(--line); color: var(--text); border-radius: 8px; padding: 7px 10px; font-size: 13px; flex: 1; min-width: 160px; }
-  input[type=checkbox] { accent-color: var(--accent); }
-  label.chk { color: var(--muted); font-size: 13px; display: inline-flex; gap: 5px; align-items: center; }
-  form.inline { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
-  .bar { height: 6px; background: #0c1628; border-radius: 99px; overflow: hidden; margin-top: 6px; }
-  .bar > i { display: block; height: 100%; background: linear-gradient(90deg, var(--accent), var(--accent2)); }
-  .events { max-height: 320px; overflow: auto; }
-  .event { padding: 6px 0; border-bottom: 1px dashed var(--line); font-size: 13px; display: flex; gap: 10px; }
-  .event:last-child { border-bottom: 0; }
-  .event time { color: var(--muted); white-space: nowrap; font-size: 12px; }
-  .k-conflict { color: var(--warn); }
-  .k-error { color: var(--danger); }
-  .k-peer_connected, .k-peer_disconnected { color: var(--accent); }
-  .toast { position: fixed; right: 20px; bottom: 20px; background: #16233c; border: 1px solid var(--line); padding: 10px 14px; border-radius: 10px; max-width: 480px; display: none; z-index: 9; white-space: pre-wrap; word-break: break-all; }
-  .toast.show { display: block; }
-  .toast.err { border-color: #6b2d2d; color: #ffb3b3; }
-  code { background: #0c1628; padding: 1px 5px; border-radius: 5px; }
-  section, .row > *, header > *, .event > span { min-width: 0; overflow-wrap: anywhere; }
-  .file-rows { max-height: 330px; overflow: auto; margin: 10px 0; }
-  .file-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 10px; align-items: center; padding: 8px 0; border-bottom: 1px solid var(--line); }
-  .file-row .mono { color: var(--text); overflow-wrap: anywhere; }
-  .file-pager { display: flex; justify-content: end; gap: 8px; }
-  .file-pager span { margin-right: auto; align-self: center; }
-  @media (max-width: 560px) {
-    header, main { padding: 14px 12px; }
-    section { padding: 14px; }
-    .stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
-    .stat .n { font-size: 17px; }
-    .event { flex-wrap: wrap; gap: 4px 8px; }
-    .event > span:last-child { width: 100%; }
-    .file-row { gap: 6px; font-size: 12px; }
-    button { min-height: 36px; }
-    .toast { left: 12px; right: 12px; }
-  }
+:root {
+  --paper:#fcfdfb; --wash:#f0f4f0; --line:#dce3df; --ink:#152e30; --muted:#536969;
+  --accent:#006b61; --tint:#d8ebe4; --danger:#ae342c; --warn:#88500a; --rail:226px;
+  font:15px/1.55 Pretendard,'Apple SD Gothic Neo','Noto Sans KR','Malgun Gothic',system-ui,sans-serif;
+  color:var(--ink); background:var(--paper); font-variant-numeric:tabular-nums; letter-spacing:-.018em;
+}
+@media(prefers-color-scheme:dark){
+  :root {color-scheme:dark;--paper:#121e20;--wash:#19292b;--line:#324446;--ink:#eef6f2;--muted:#aec1be;
+    --accent:#7bdcc3;--tint:#224741;--danger:#ff9d94;--warn:#ffcb80}
+}
+* {box-sizing:border-box;min-width:0}
+[hidden]{display:none!important}
+body,h1,h2,p {margin:0}
+body {display:grid;grid-template-columns:var(--rail) minmax(0,1fr);overflow-wrap:anywhere;word-break:keep-all}
+button,input,summary {font:inherit;letter-spacing:inherit;color:inherit}
+button,summary,a {cursor:pointer;touch-action:manipulation}
+button,input {border-radius:7px;border:1px solid var(--line);min-height:38px;padding:7px 13px}
+button {background:#08675f;color:white;font-size:14px;font-weight:600;border-color:transparent}
+button.ghost,button.danger,input {background:var(--paper);color:var(--ink);border-color:var(--line)}
+button.danger,.err,#selectionStatus.error {color:var(--danger)}
+#selectionStatus.error {border-left:3px solid currentColor}
+button:hover:not(:disabled){filter:brightness(.91)}
+button:disabled {opacity:.5;cursor:default}
+:focus-visible {outline:3px solid var(--accent);outline-offset:3px}
+input[type=text]{flex:1 1 200px;font-size:16px}
+input[type=checkbox]{min-height:18px;width:18px;accent-color:var(--accent)}
+svg {width:20px;height:20px;flex:none;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+.rail {background:var(--wash);border-right:1px solid var(--line)}
+header {position:sticky;top:0;height:100vh;display:flex;flex-direction:column;padding:32px 18px;overflow:auto}
+.brand,nav a,.row,.inline,.chk,h2,.file-pager,.mast,.tools,.actions {display:flex;align-items:center;gap:9px}
+.brand {font:bold 34px/1 Arial,sans-serif;letter-spacing:-2px;padding:0 10px 42px}
+.brand svg {width:38px;height:36px;color:var(--accent);stroke-width:3.5}
+nav a {text-decoration:none;color:var(--muted);border-radius:7px;font-weight:550;gap:14px;padding:11px 13px;margin-bottom:4px}
+nav a[aria-current] {background:var(--tint);color:var(--accent);font-weight:700}
+nav a:hover,summary:hover,.menu button:hover {background:var(--line)}
+nav a:nth-child(4){margin-top:24px}
+.node {margin-top:auto;padding:24px 10px 0;font-size:13px;color:var(--muted)}
+#device {display:block;color:var(--ink);font-size:16px;margin:4px 0}
+main {padding:clamp(24px,4vw,64px);max-width:1480px}
+.mast,h2,.between {justify-content:space-between}
+h1 {font-size:clamp(26px,2.4vw,36px);letter-spacing:-.055em;line-height:1.25}
+h2 {font-size:20px;font-weight:750;letter-spacing:-.035em;margin-bottom:10px;flex-wrap:wrap}
+section {margin-top:28px;scroll-margin:24px}
+#pageName:focus,#filePanel:focus {outline:none}
+#stats {grid-template-columns:repeat(3,minmax(0,1fr))}
+#stats .stat:nth-child(3n+1){padding-left:0;border:0}
+.mast .ghost {min-width:46px;justify-content:center}
+.mast,.row,.inline,.file-pager {flex-wrap:wrap}
+.tools button {display:flex;align-items:center;gap:6px;min-height:42px}
+#fresh {font-size:13px;margin-top:6px;color:var(--muted)}
+#fresh.err {color:var(--danger)}
+.stats {display:grid;grid-template-columns:repeat(4,minmax(0,1fr));border-block:1px solid var(--line);margin-top:26px;padding:22px 0;gap:18px 0}
+.stat {padding-left:clamp(12px,2.3vw,42px);border-left:1px solid var(--line)}
+.stat:first-child{border:none;padding:0}
+.n {font-size:clamp(22px,2vw,32px);letter-spacing:-.045em;font-weight:600;line-height:1.3}
+.l {font-size:14px;color:var(--muted);margin-bottom:5px}
+.n small,h2 small {font-size:14px;color:var(--muted);font-weight:500;letter-spacing:0}
+.muted,.path,time {color:var(--muted);font-size:14px}
+.path,.mono,time {font:13px/1.6 ui-monospace,Consolas,monospace;letter-spacing:0}
+.card,.file-row,.event {border-bottom:1px solid var(--line);padding:15px 0;color:var(--ink)}
+.card:first-child,.file-row:first-child,.event:first-child {border-top:1px solid var(--line)}
+.folder {display:grid;grid-template-columns:40px minmax(120px,1fr) minmax(70px,12%) minmax(100px,16%) auto;align-items:center;gap:14px;padding:6px 0}
+.folder svg {width:38px;height:34px;stroke:var(--accent);fill:var(--tint);stroke-width:1.2}
+.folder b {font-size:16px}
+.folder .path {white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.badge {display:inline-block;font-size:13px;color:var(--muted);font-weight:500}
+.badge + .badge {margin-left:8px}
+.ok,.ro,.link {color:var(--accent)}
+.warn {color:var(--warn)}
+.link {background:transparent;padding:5px 0}
+summary {color:var(--muted);font-size:14px;padding:9px 5px;border-radius:5px;width:fit-content}
+.actions details {position:relative}
+.actions summary {list-style:none;width:40px;line-height:22px;text-align:center;font-weight:800;letter-spacing:2px}
+summary::-webkit-details-marker {display:none}
+.menu {position:absolute;right:0;top:100%;width:min(218px,80vw);background:var(--paper);border:1px solid var(--line);box-shadow:0 8px 28px #092c3021;z-index:3;padding:6px;border-radius:10px}
+.menu button {display:block;text-align:left;width:100%;background:transparent;color:var(--ink);border:none}
+.menu .danger {color:var(--danger);border-top:1px solid var(--line);border-radius:0;margin-top:5px}
+.metadata {font-size:13px;color:var(--muted);padding:8px 12px}
+.integrity-result:not(:empty),#selectionStatus:not(:empty) {white-space:pre-wrap;background:var(--wash);padding:14px;margin-top:10px;max-height:240px;overflow:auto}
+.inline {margin-top:18px}
+fieldset {border:0;padding:0;margin:22px 0;width:100%}
+legend {font-weight:650;padding:0}
+.file-rows {max-height:54vh;overflow:auto;margin-top:16px}
+.file-row {display:grid;grid-template-columns:1fr auto auto;align-items:center;gap:10px;padding:10px 3px}
+.file-pager {justify-content:flex-end}
+#fileCount {margin-right:auto}
+.bar {background:var(--line);margin:8px 0}
+.bar i {display:block;background:var(--accent);height:5px}
+.event {display:grid;grid-template-columns:190px minmax(125px,20%) 1fr;gap:16px;align-items:baseline;padding-block:12px}
+.event>span:first-of-type {font-weight:600}
+.event .mono {font-size:12px}
+#preview .event {grid-template-columns:90px minmax(110px,18%) 1fr;font-size:14px}
+#preview time {white-space:nowrap}
+.empty {padding:14px 0;border-block:1px solid var(--line);color:var(--muted)}
+#transfers .empty {border:0;border-left:3px solid var(--accent);padding:10px 15px;background:var(--wash)}
+.toast {display:none;position:fixed;z-index:8;bottom:20px;right:20px;padding:16px 20px;max-width:min(480px,90vw);max-height:50vh;overflow:auto;border-radius:9px;background:var(--ink);color:var(--paper);white-space:pre-wrap;pointer-events:none}
+.toast.show {display:block}.toast.err{background:#982d28;color:white}.toast.manual {pointer-events:auto;user-select:text}
+@media(max-width:990px){
+ body {display:block}
+ .rail {border:0}
+ header {position:static;height:auto;padding:14px 22px 0;border:0;border-bottom:1px solid var(--line)}
+ .brand {font-size:26px;padding:0}.brand svg{width:30px}
+ nav {display:flex;overflow:auto;gap:4px;padding:9px 3px}
+ nav a,nav a:nth-child(4){flex:none;margin:0;gap:7px;padding:10px}
+ .node {position:absolute;right:20px;top:14px;padding:0;max-width:50%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+ .node>span {display:none}#device{display:inline;font-size:14px;line-height:36px}
+ main {margin:0;padding:26px 22px 70px}
+}
+@media(max-width:720px){
+ main {padding-inline:16px}header{padding-inline:13px}
+ h1{font-size:25px}h2{font-size:18px;margin-bottom:10px}section{margin-top:26px}
+ button,.actions summary {min-height:44px}button{padding:8px 10px}
+ .tools {gap:5px}.tools button{min-height:44px}.tools button svg{width:17px}
+ .stats {grid-template-columns:1fr 1fr;margin-top:18px;padding:16px 0}.stat:nth-child(odd){border:none;padding:0}
+ .folder {grid-template-columns:34px 1fr auto;gap:7px 10px}.folder svg{width:32px}.folder .actions{grid-area:1/3;gap:2px}
+ .folder .permissions{grid-column:3;white-space:nowrap;text-align:right}
+ .permissions .muted {display:inline;margin-left:6px;font-size:13px}
+ .folder .quantity {grid-column:2;font-size:13px;color:var(--muted)}
+ .actions summary {width:44px}.folder .path{white-space:normal}
+ #stats {grid-template-columns:1fr 1fr}
+ #stats .stat:nth-child(even){border-left:1px solid var(--line);padding-left:12px}
+ nav {display:grid;grid-template-columns:repeat(3,1fr);gap:0}
+ nav a,nav a:nth-child(4){font-size:13px;padding:6px 0;min-height:44px;justify-content:center}
+ nav svg {display:none}
+ .event,#preview .event {grid-template-columns:auto 1fr;gap:5px 12px}.event>span:last-child{grid-column:1/-1}
+ .file-row {grid-template-columns:1fr auto}.file-actions{grid-column:1/-1;justify-content:flex-end}
+ .toast{bottom:12px;right:12px}.inline>* {flex-basis:100%}
+}
+@media(prefers-reduced-motion:no-preference){button,nav a,summary{transition:background-color .15s,filter .15s}}
 </style>
 </head>
 <body>
+<div class="rail">
 <header>
-  <div>
-    <h1>tide <span>파일 동기화</span></h1>
-    <div class="dev" id="devline">불러오는 중…</div>
-  </div>
-  <div class="row">
-    <span class="badge" id="discBadge">발견: —</span>
-    <span class="badge ok" id="verBadge">v—</span>
-  </div>
+  <div class="brand"><svg viewBox="0 0 40 36" aria-hidden="true"><path d="M3 15C16 15 17 3 27 3M3 24C17 24 20 10 36 10M12 33C24 33 26 20 36 20"/></svg>tide</div>
+  <nav aria-label="메인 메뉴">
+    <a href="#overview"><svg viewBox="0 0 24 24"><path d="M3 3h7v10H3zM14 3h7v5h-7zM3 17h7v4H3zM14 12h7v9h-7z"/></svg>대시보드</a>
+    <a href="#foldersView"><svg viewBox="0 0 24 24"><path d="M3 5h7l2 3h9v12H3zM3 11h18"/></svg>동기화 폴더</a>
+    <a href="#network"><svg viewBox="0 0 24 24"><path d="M3 4h18v13H3zM12 17v4M8 21h8"/></svg>기기 관리</a>
+    <a href="#sharing"><svg viewBox="0 0 24 24"><path d="M9 15l6-6M11 7l2-2a5 5 0 0 1 7 7l-3 3M13 17l-2 2a5 5 0 0 1-7-7l3-3"/></svg>공유 및 승인</a>
+    <a href="#bin"><svg viewBox="0 0 24 24"><path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7M14 10v7"/></svg>휴지통</a>
+    <a href="#activity"><svg viewBox="0 0 24 24"><path d="M2 12h5l3-8 4 16 3-8h5"/></svg>활동 기록</a>
+  </nav>
+  <div class="node"><span>이 기기</span><b id="device"></b><span id="verBadge"></span></div>
 </header>
-
+</div>
 <main>
-  <section>
-    <h2>상태</h2>
-    <div class="stats" id="stats"></div>
-  </section>
-
-  <section class="half">
-    <h2>진행 중인 전송</h2>
-    <div id="transfers" class="muted">없음</div>
-  </section>
-
-  <section class="half">
+  <div class="mast">
+    <div><h1 id="pageName" tabindex="-1">대시보드</h1><p id="fresh">연결 중…</p></div>
+    <div class="tools">
+      <button class="ghost" aria-label="새로고침" onclick="poll()"><svg viewBox="0 0 24 24"><path d="M20 10a8 8 0 1 0 0 5M20 4v6h-6"/></svg></button>
+      <button onclick="openAdd()"><svg viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></svg>폴더 추가</button>
+    </div>
+  </div>
+  <div data-views="overview">
+    <div class="stats" id="summaryStats"></div>
+    <section><h2>전송 현황 <button class="link" onclick="location.hash='network'">상세 통계</button></h2>
+      <div id="transfers" class="muted">조회 중…</div>
+    </section>
+  </div>
+  <section data-views="overview sharing" id="approvalPanel">
     <h2>쓰기 승인 대기 <span class="badge warn" id="reqCount">0</span></h2>
     <div id="requests" class="muted">없음</div>
   </section>
-
+  <div data-views="overview foldersView">
   <section>
-    <h2>폴더 <button class="ghost" onclick="poll()">새로고침</button></h2>
-    <div id="folders" class="muted">폴더 없음</div>
-    <form class="inline" onsubmit="addFolder(event)">
-      <input type="text" id="newFolderPath" placeholder="추가할 폴더 경로 (예: /home/user/Docs)">
-      <input type="text" id="newFolderName" placeholder="이름 (선택)">
-      <button type="submit">폴더 추가</button>
+    <h2>동기화 폴더 <button class="link" onclick="location.hash='sharing'">초대 링크로 합류</button></h2>
+    <form class="inline" id="addForm" hidden onsubmit="addFolder(event)">
+      <input type="text" id="newFolderPath" required aria-label="폴더 경로" placeholder="폴더 경로 (예: /home/user/Docs)">
+      <input type="text" id="newFolderName" aria-label="폴더 이름" placeholder="이름 (선택)">
+      <button type="submit">등록</button>
+      <button type="button" class="ghost" onclick="this.form.hidden=true">취소</button>
     </form>
+    <div id="folders" class="muted">조회 중…</div>
   </section>
 
   <section id="filePanel" hidden>
@@ -122,9 +187,22 @@
       <label class="chk"><input type="checkbox" id="showDeleted" onchange="showFiles(fileView.id, this.checked)"> 삭제 기록만 보기</label>
       <button class="ghost" onclick="showFiles(fileView.id, fileView.deleted)">처음부터 새로고침</button>
     </div>
-    <div id="fileRows" class="file-rows muted" aria-live="polite"></div>
+    <fieldset id="selection">
+      <legend>이 기기의 선택 동기화</legend>
+      <div id="selectionSettings" class="card">
+        <b id="selectionMode"></b>
+        <p class="muted" id="selectionHelp">제외하면 이 기기에서만 업로드와 다운로드를 중지하고 원본은 유지합니다. 목록에 없는 파일은 경로를 입력하세요. 피어 연결과 폴더 제외 규칙에 따라 받지 못할 수 있습니다.</p>
+        <form class="inline" onsubmit="event.preventDefault(); changeSelection(document.getElementById('receivePath').value, true)">
+          <input type="text" id="receivePath" required aria-label="받을 파일의 상대 경로" aria-describedby="selectionHelp" placeholder="상대 경로 (예: 문서/보고서.pdf)">
+          <button type="submit">파일 받기</button>
+        </form>
+        <div class="row" id="resumeFiles"></div>
+      </div>
+      <div role="status" id="selectionStatus"></div>
+      <div id="fileRows" class="file-rows muted"></div>
+    </fieldset>
     <div class="file-pager">
-      <span class="muted" id="fileCount"></span>
+      <span class="muted" id="fileCount" role="status"></span>
       <button class="ghost" id="filesPrev">이전</button>
       <button class="ghost" id="filesNext">다음</button>
     </div>
@@ -137,32 +215,42 @@
     <div id="history" class="muted"></div>
   </section>
 
-  <section class="half">
+  </div>
+  <section data-views="overview" id="recent">
+    <h2>최근 활동 <button class="link" onclick="location.hash='activity'">전체 보기</button></h2>
+    <div id="preview"></div>
+  </section>
+  <section data-views="sharing">
     <h2>초대 링크로 합류</h2>
     <form class="inline" onsubmit="joinFolder(event)">
-      <input type="text" id="joinLink" placeholder="tide://invite/…">
-      <input type="text" id="joinPath" placeholder="저장할 로컬 폴더 경로">
+      <input type="text" id="joinLink" aria-label="초대 링크" placeholder="tide://invite/…">
+      <input type="text" id="joinPath" aria-label="저장 경로" placeholder="저장할 로컬 폴더 경로">
       <label class="chk"><input type="checkbox" id="joinPreserve"> 기존 파일 보존(--preserve-existing)</label>
       <button type="submit">합류</button>
     </form>
     <p class="muted" style="margin:8px 0 0">초대 링크는 만료·1회용이 기본이며, 안에는 폴더 키와 읽기전용 여부가 서명되어 있습니다. 로컬 폴더가 비어 있지 않으면 거부하며, 기존 파일 보존을 선택하면 기존 파일을 충돌 사본으로 남기고 합류합니다.</p>
   </section>
 
-  <section class="half">
-    <h2>피어</h2>
+  <section data-views="network">
+    <h2>이 기기 <span class="badge" id="discBadge"></span></h2>
+    <div class="muted" id="devline"></div>
+    <details open><summary>전송 및 검색 통계</summary><div class="stats" id="stats"></div></details>
+  </section>
+  <section data-views="network">
+    <h2>연결 기기</h2>
     <div id="peers" class="muted">없음</div>
     <form class="inline" onsubmit="addPeer(event)">
-      <input type="text" id="peerAddr" placeholder="수동 피어 주소 host:port (예: 100.64.0.3:7654)">
+      <input type="text" id="peerAddr" aria-label="기기 주소" placeholder="기기 주소 (예: 100.64.0.3:7654)">
       <button type="submit">주소 추가</button>
     </form>
   </section>
 
-  <section class="half">
-    <h2>휴지통</h2>
+  <section data-views="bin">
+    <h2>삭제한 파일</h2>
     <div id="trash" class="muted">비어 있음</div>
   </section>
 
-  <section>
+  <section data-views="activity">
     <h2>이벤트</h2>
     <div id="events" class="events muted">없음</div>
   </section>
@@ -172,10 +260,48 @@
 <div class="toast" id="toast" role="status"></div>
 
 <script>
+const byId = id => document.getElementById(id);
+let view;
+function navigate() {
+  const links = [...document.querySelectorAll('nav a')];
+  const active = links.find(a => a.hash === location.hash) || links[0];
+  for (const link of links) link.removeAttribute('aria-current');
+  active.setAttribute('aria-current','page');
+  view = active.hash.slice(1);
+  byId('pageName').textContent = active.textContent;
+  document.querySelectorAll('[data-views]').forEach(panel => {
+    panel.hidden = !panel.dataset.views.split(' ').includes(view);
+  });
+  showApprovals();
+  if (location.hash) byId('pageName').focus({preventScroll:true});
+  window.scrollTo(0,0);
+}
+function showApprovals() {
+  byId('approvalPanel').hidden = view !== 'sharing' && !(view === 'overview' && Number(byId('reqCount').textContent));
+}
+function openAdd() {
+  if (!['overview','foldersView'].includes(view)) location.hash = 'foldersView';
+  byId('addForm').hidden = false;
+  requestAnimationFrame(() => byId('newFolderPath').focus());
+}
+function dismissMenu(event) {
+  const details = document.querySelector('.actions details[open]');
+  if (!details) return;
+  if (event.type === 'keydown' && event.key !== 'Escape') return;
+  if (event.type === 'click' && details.contains(event.target) && !event.target.closest('button')) return;
+  details.open = false;
+  if (event.type === 'keydown') details.querySelector('summary').focus();
+}
+// Close before the action renders, otherwise the open-menu polling guard hides progress.
+document.addEventListener('click', dismissMenu, true);
+document.addEventListener('keydown', dismissMenu);
+window.addEventListener('hashchange',navigate);
 let state = null;
 let historyCtx = null;
 let fileView = null;
 const gcRunning = new Set();
+const integrityChecks = new Map();
+const savingOptions = new Set();
 const API_TOKEN = new URLSearchParams(location.search).get('token') || '';
 
 function esc(s) {
@@ -217,10 +343,17 @@ async function poll() {
     render();
     if (historyCtx) loadHistory(historyCtx);
   } catch (e) {
-    document.getElementById('devline').textContent = 'API 오류: ' + e.message;
+    byId('fresh').className = 'err';
+    byId('fresh').textContent = '상태 갱신 실패 · ' + e.message;
   }
 }
 
+const activityLabels = {
+  folder_added:'폴더 추가', folder_removed:'폴더 제거', peer_connected:'기기 연결', peer_disconnected:'연결 종료',
+  file_received:'파일 수신', file_recovered:'파일 복구', scan:'폴더 검색', scan_complete:'검색 완료',
+  local_file_removed:'파일 삭제', local_file_changed:'파일 변경', local_file_added:'파일 추가',
+  file_deleted:'파일 삭제', conflict:'파일 충돌', file_restored:'파일 복원', folder_joined:'폴더 합류'
+};
 function render() {
   const s = state;
   document.getElementById('devline').innerHTML =
@@ -232,6 +365,13 @@ function render() {
   else { db.textContent = 'Tailscale 미사용' + (d.manual_peers && d.manual_peers.length ? ' · 수동 ' + d.manual_peers.length : ''); db.className = 'badge'; }
 
   const st = s.stats || {};
+  byId('device').textContent = s.device_name;
+  byId('fresh').className = '';
+  byId('fresh').textContent = '마지막 확인  ' + new Date().toLocaleTimeString('ko-KR', {hour12:false});
+  const metrics = [['동기화 파일',s.folders.reduce((n,f)=>n+f.files,0).toLocaleString('ko-KR')],
+    ['연결된 기기',`${s.peers.filter(p=>p.connected).length} <small>/ ${s.peers.length}대</small>`],
+    ['받은 데이터',fmtBytes(st.bytes_received)],['보낸 데이터',fmtBytes(st.bytes_served)]];
+  byId('summaryStats').innerHTML = metrics.map(([label,value])=>`<div class="stat"><div class="l">${label}</div><div class="n">${value}</div></div>`).join('');
   document.getElementById('stats').innerHTML = `
     <div class="stat"><div class="n">${s.folders.length}</div><div class="l">폴더</div></div>
     <div class="stat"><div class="n">${s.folders.reduce((a,f)=>a+f.files,0)}</div><div class="l">동기화 파일</div></div>
@@ -253,32 +393,37 @@ function render() {
       <div class="bar"><i style="width:${pct}%"></i></div>
       <div class="muted" style="font-size:12px">청크 ${t.done_chunks}/${t.total_chunks} · ${fmtBytes(t.done_bytes)} / ${fmtBytes(t.total_bytes)} (${pct}%)</div>
     </div>`;
-  }).join('') : '<span class="muted">없음</span>';
+  }).join('') : '<div class="empty">현재 전송 중인 파일이 없습니다.</div>';
 
   document.getElementById('reqCount').textContent = (s.pending_write_requests||0);
+  showApprovals();
 
   if (fileView && !s.folders.some(f => f.id === fileView.id)) closeFiles();
   const foldersEl = document.getElementById('folders');
-  foldersEl.innerHTML = s.folders.length ? s.folders.map(f => `
+  const folderCards = s.folders.length ? s.folders.map(f => `
     <div class="card">
-      <div class="row between">
-        <div>
-          <b>${esc(f.name)}</b>
-          ${f.pending_join ? '<span class="badge warn">합류 대기 중</span>' : ''}
-          <span class="badge ${f.read_only?'ro':'ok'}">${f.read_only?'읽기전용':'읽기/쓰기'}</span>
-          <span class="badge">${f.role==='owner'?'내 폴더':'공유받음'}</span>
-          ${f.excludes.length ? `<span class="badge warn">제외 ${f.excludes.length}</span>` : ''}
-        </div>
-        <div class="row">
+      <div class="folder">
+        <svg viewBox="0 0 32 28" aria-hidden="true"><path d="M2 7V5a2 2 0 0 1 2-2h8l4 4h12a2 2 0 0 1 2 2v14H2Z"/><path d="M2 11h28v12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2Z"/></svg>
+        <div><b>${esc(f.name)}</b><div class="path" title="${esc(f.path)}">${esc(f.path)}</div></div>
+        <div class="quantity">파일 ${f.files.toLocaleString('ko-KR')}개</div>
+        <div class="permissions"><span class="badge ok">${f.read_only?'읽기 전용':'읽기/쓰기'}</span><div class="muted">${f.role==='owner'?'내 폴더':'공유받음'}</div></div>
+        <div class="actions">
           <button class="ghost" onclick="showFiles('${f.id}')">파일 보기</button>
-          <button class="ghost" onclick="rescan('${f.id}')">다시 스캔</button>
-          <button class="ghost" onclick="collectChunks('${f.id}')" ${gcRunning.has(f.id)?'disabled':''}>청크 정리</button>
-          ${f.role==='owner' ? `<button class="ghost" onclick="invite('${f.id}', false)">초대 링크</button><button class="ghost" onclick="invite('${f.id}', true)">읽기전용 초대</button>` : ''}
-          <button class="danger" onclick="removeFolder('${f.id}')">제거</button>
+          <details><summary aria-label="${esc(f.name)} 관리">···</summary>
+            <div class="menu">
+              ${f.role==='owner' ? `<button onclick="invite('${f.id}', false)">초대 링크</button><button onclick="invite('${f.id}', true)">읽기전용 초대</button>` : ''}
+              <button onclick="rescan('${f.id}')">다시 스캔</button>
+              <button onclick="checkIntegrity('${f.id}')" ${integrityChecks.get(f.id)?.running?'disabled':''}>무결성 검사</button>
+              <button onclick="collectChunks('${f.id}')" ${gcRunning.has(f.id)?'disabled':''}>청크 정리</button>
+              <div class="metadata">삭제 기록 ${f.tombstones}개 · 청크 ${f.chunk_size} B<br>폴더 ID <span class="mono">${esc(f.id)}</span></div>
+              <button class="danger" onclick="removeFolder('${f.id}')">제거</button>
+            </div>
+          </details>
         </div>
       </div>
-      <div class="path">${esc(f.path)}</div>
-      <div class="muted" style="font-size:12px;margin-top:4px">파일 ${f.files} · 삭제 기록 ${f.tombstones} · 청크 ${f.chunk_size} B · 폴더 ID <span class="mono">${esc(f.id)}</span></div>
+      ${f.pending_join ? '<span class="badge warn">합류 대기 중</span>' : ''}
+      ${f.excludes.length ? `<span class="badge warn">제외 ${f.excludes.length}개</span>` : ''}
+      <div class="integrity-result" role="status">${esc(integrityChecks.get(f.id)?.message)}</div>
       ${f.pending_mass_delete ? `<div class="card" style="margin-top:8px;border-color:#5d4a1d">
         <div class="row between">
           <div><span class="badge warn">대량 삭제 보류 ${f.pending_mass_delete.count}개</span>
@@ -288,7 +433,13 @@ function render() {
         ${(f.pending_mass_delete.sample_paths||[]).length ? `<div class="path">${f.pending_mass_delete.sample_paths.map(p=>esc(p)).join(', ')}${f.pending_mass_delete.count > f.pending_mass_delete.sample_paths.length ? ' …' : ''}</div>` : ''}
       </div>` : ''}
       ${f.peers.length ? `<div class="muted" style="font-size:12px;margin-top:4px">공유 피어: ${f.peers.map(p=>esc(p.device_name)+(p.read_only?' 🔒':'')).join(', ')}</div>` : ''}
-    </div>`).join('') : '<span class="muted">폴더 없음</span>';
+    </div>`).join('') : '<div class="empty">폴더를 추가하거나 초대 링크로 공유 폴더에 합류하세요.</div>';
+
+  // Keep keyboard focus and report scroll position during unchanged polls.
+  if (foldersEl._cards !== folderCards && !foldersEl.querySelector('details[open]')) {
+    foldersEl.innerHTML = folderCards;
+    foldersEl._cards = folderCards;
+  }
 
   // pending requests from events/status
   loadRequests();
@@ -310,10 +461,11 @@ function render() {
   document.getElementById('events').innerHTML = evs.length ? evs.map(e => `
     <div class="event">
       <time>${fmtTime(e.ts)}</time>
-      <span class="k-${esc(e.kind)}">${esc(e.kind)}</span>
+      <span title="${esc(e.kind)}">${esc(activityLabels[e.kind] || '기타 활동')}</span>
       <span>${esc(e.message)}${e.folder_id ? ` <span class="muted mono">[${esc(e.folder_id.slice(0,8))}]</span>` : ''}</span>
     </div>`).join('') : '<span class="muted">없음</span>';
 
+  byId('preview').innerHTML = evs.slice(0,4).map(e=>`<div class="event"><time title="${fmtTime(e.ts)}">${new Date(e.ts).toLocaleTimeString('ko-KR',{hour12:false})}</time><span title="${esc(e.kind)}">${esc(activityLabels[e.kind] || '기타 활동')}</span><span>${esc(e.message)}</span></div>`).join('') || '<div class="empty">아직 기록된 활동이 없습니다.</div>';
   loadTrash();
 }
 
@@ -322,12 +474,13 @@ async function loadRequests() {
     const data = await api('GET', '/requests?state=pending');
     const reqs = data.requests || [];
     document.getElementById('reqCount').textContent = reqs.length;
+    showApprovals();
     document.getElementById('requests').innerHTML = reqs.length ? reqs.map(r => `
       <div class="card">
         <div class="row between">
           <div><b>${esc(r.device_name)}</b> · <span class="mono">${esc(r.path)}</span></div>
           <div class="row">
-            <button class="ok" onclick="decide('${esc(r.folder_id)}','${esc(r.id)}', true)">승인</button>
+            <button onclick="decide('${esc(r.folder_id)}','${esc(r.id)}', true)">승인</button>
             <button class="danger" onclick="decide('${esc(r.folder_id)}','${esc(r.id)}', false)">거부</button>
           </div>
         </div>
@@ -360,6 +513,7 @@ async function addFolder(ev) {
     await api('POST', '/folders', { path, name: name || null });
     document.getElementById('newFolderPath').value = '';
     document.getElementById('newFolderName').value = '';
+    byId('addForm').hidden = true;
     toast('폴더 추가됨: ' + path);
     poll();
   } catch (e) { toast('폴더 추가 실패: ' + e.message, true); }
@@ -392,18 +546,129 @@ async function collectChunks(id) {
   finally { gcRunning.delete(id); poll(); }
 }
 
+function integritySummary(r) {
+  const needsReview = r.unrecoverable_chunks || r.unrecoverable_files.length ||
+    r.invalid_manifests.length || r.changed_files.length || r.unavailable_files.length;
+  const outcome = needsReview ? '확인 필요' : r.repaired_chunks ? '복구 완료' : '이상 없음';
+  const lines = [
+    `무결성 검사 · ${outcome} — 파일 ${r.checked_files}개 · 청크 ${r.checked_chunks}개 검사`,
+    `청크: 누락 ${r.missing_chunks} · 손상 ${r.corrupt_chunks} · 읽기 실패 ${r.unreadable_chunks} · 복구 ${r.repaired_chunks} · 복구 불가 ${r.unrecoverable_chunks}`
+  ];
+  for (const [label, paths] of [['복구 불가', r.unrecoverable_files], ['잘못된 매니페스트', r.invalid_manifests],
+      ['변경된 원본', r.changed_files], ['원본 접근 실패', r.unavailable_files], ['손상 감지', r.damaged_files]]) {
+    if (paths.length) lines.push(`${label} ${paths.length}개: ${paths.slice(0,10).join(', ')}${paths.length > 10 ? ' …' : ''}`);
+  }
+  if (needsReview) lines.push('원본과 백업을 확인하세요. 변경된 원본은 다시 스캔한 뒤 검사하세요.');
+  return lines.join('\n');
+}
+
+async function checkIntegrity(id) {
+  if (integrityChecks.get(id)?.running) return;
+  integrityChecks.set(id, {running:true, message:'무결성 검사 중… 원본과 일치하는 청크는 자동 복구합니다.'});
+  render();
+  try {
+    const report = await api('POST', `/folders/${id}/integrity`);
+    integrityChecks.set(id, {message:integritySummary(report)});
+  } catch (e) {
+    integrityChecks.set(id, {message:'무결성 검사 실패: ' + e.message});
+  }
+  render();
+}
+
+// Anchor at the folder root and escape glob operators, even for a single basename.
+function filePattern(path) {
+  return '/' + path.replace(/[\\*?\[\]{}]/g, '\\$&');
+}
+
+function renderSelection(folder) {
+  const selected = folder.selected_subpaths;
+  document.getElementById('selectionMode').textContent =
+    (selected.length ? `선택 경로 ${selected.length}개` : '전체 경로') + ` · 기기 규칙 ${folder.excludes.length}개`;
+  const resume = document.getElementById('resumeFiles');
+  resume.replaceChildren();
+  for (const pattern of folder.excludes) {
+    if (!pattern.startsWith('/')) continue;
+    const path = pattern.slice(1).replace(/\\(.)/g, '$1');
+    if (filePattern(path) !== pattern || path.endsWith('/')) continue;
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'ghost';
+    button.textContent = '다시 받기: ' + path;
+    button.onclick = () => changeSelection(path, true);
+    resume.append(button);
+  }
+}
+
+async function changeSelection(path, receive) {
+  const {id} = fileView;
+  if (savingOptions.has(id)) return;
+  const status = document.getElementById('selectionStatus');
+  const fieldset = document.getElementById('selection');
+  if (path !== path.trim() || /[\\\x00-\x1f]|^[a-z]:/i.test(path) ||
+      path.split('/').some(part => !part || part === '.' || part === '..')) {
+    status.className = 'error';
+    status.textContent = '폴더 안의 파일 상대 경로를 입력하세요. 구분자는 / 입니다.';
+    return;
+  }
+  savingOptions.add(id);
+  fieldset.disabled = true;
+  status.className = '';
+  status.textContent = '설정 저장 및 다시 스캔 중…';
+  try {
+    // Never infer the folder selection from a page of the local index.
+    const folder = (await api('GET', '/status')).folders.find(f => f.id === id);
+    if (!folder) throw new Error('폴더를 찾을 수 없습니다.');
+    const {selected_subpaths, excludes} = folder;
+    const pattern = filePattern(path);
+    const changes = {};
+    if (receive) {
+      const covered = !selected_subpaths.length || selected_subpaths.some(value => {
+        const prefix = value.trim().replace(/^\/+|\/+$/g, '');
+        return !prefix || path === prefix || path.startsWith(prefix + '/');
+      });
+      if (!covered) changes.selected_subpaths = [...selected_subpaths, path];
+      if (excludes.includes(pattern)) changes.excludes = excludes.filter(rule => rule !== pattern);
+    } else {
+      changes.excludes = [...excludes.filter(rule => rule !== pattern), pattern];
+    }
+    await api('PUT', `/folders/${id}/options`, changes);
+    if (fileView?.id === id) {
+      if (receive) document.getElementById('receivePath').value = '';
+      await showFiles(id, fileView.deleted);
+      if (fileView?.id === id) status.textContent = path + (receive ? ' · 동기화 요청됨 (제외 규칙 적용)' : ' · 동기화 제외됨');
+    }
+    poll();
+  } catch (e) {
+    if (fileView?.id === id) {
+      status.className = 'error';
+      status.textContent = '선택 동기화 실패: ' + e.message + ' · 새로고침해서 설정을 확인하세요.';
+    }
+  } finally {
+    savingOptions.delete(id);
+    if (fileView?.id === id) fieldset.disabled = false;
+  }
+}
+
 function closeHistory() {
   historyCtx = null;
   document.getElementById('historyPanel').hidden = true;
 }
 
 function closeFiles() {
+  if (byId('filePanel').contains(document.activeElement)) {
+    const index = state.folders.findIndex(f => f.id === fileView?.id);
+    byId('folders').querySelectorAll('.actions > button')[index]?.focus();
+  }
   fileView = null;
   document.getElementById('filePanel').hidden = true;
   closeHistory();
 }
 
 async function showFiles(id, deleted=false, after='', previous=[]) {
+  if (fileView?.id !== id) document.getElementById('receivePath').value = '';
+  document.getElementById('selectionSettings').hidden = true;
+  document.getElementById('selectionStatus').textContent = '';
+  document.getElementById('selection').disabled = savingOptions.has(id);
   const ctx = { id, deleted, after, previous, rows:[] };
   fileView = ctx;
   closeHistory();
@@ -413,7 +678,12 @@ async function showFiles(id, deleted=false, after='', previous=[]) {
   const back = document.getElementById('filesPrev');
   const next = document.getElementById('filesNext');
   const name = state.folders.find(f => f.id === id)?.name || id;
-  panel.hidden = false;
+  if (panel.hidden) {
+    panel.hidden = false;
+    panel.tabIndex = -1;
+    panel.focus({preventScroll:true});
+    panel.scrollIntoView({block:'start'});
+  }
   document.getElementById('fileTitle').textContent = name + (deleted ? ' · 삭제 기록' : ' · 파일');
   document.getElementById('showDeleted').checked = deleted;
   back.disabled = next.disabled = true;
@@ -422,15 +692,27 @@ async function showFiles(id, deleted=false, after='', previous=[]) {
   panel.scrollIntoView({block:'nearest'});
   try {
     const query = new URLSearchParams({limit:50, after, deleted});
-    const page = await api('GET', `/folders/${id}/files?${query}`);
+    const [page, current] = await Promise.all([
+      api('GET', `/folders/${id}/files?${query}`), api('GET', '/status')
+    ]);
     if (fileView !== ctx) return;
+    if (!deleted) {
+      renderSelection(current.folders.find(f => f.id === id));
+      document.getElementById('selectionSettings').hidden = false;
+    }
     ctx.rows = deleted ? page.tombstones : page.files;
     rows.innerHTML = ctx.rows.length ? ctx.rows.map((file, i) => `
       <div class="file-row">
         <span class="mono">${esc(file.path)}</span>
         <span>v${file.version}${deleted?'':' · '+fmtBytes(file.size)}</span>
-        <button class="ghost" data-row="${i}">이력</button>
+        <div class="row file-actions">
+          ${deleted ? '' : `<button class="ghost" data-exclude="${i}" aria-label="동기화 제외: ${esc(file.path)}">동기화 제외</button>`}
+          <button class="ghost" data-row="${i}">이력</button>
+        </div>
       </div>`).join('') : (deleted ? '삭제 기록이 없습니다.' : '색인된 파일이 없습니다.');
+    rows.querySelectorAll('[data-exclude]').forEach(button => {
+      button.onclick = () => changeSelection(ctx.rows[button.dataset.exclude].path, false);
+    });
     rows.querySelectorAll('[data-row]').forEach(button => {
       button.onclick = () => showHistory(id, ctx.rows[button.dataset.row].path);
     });
@@ -469,8 +751,18 @@ async function confirmDeletes(id) {
 async function invite(id, readOnly) {
   try {
     const info = await api('POST', '/folders/' + id + '/invite', { read_only: readOnly, one_time: true });
-    const ok = await navigator.clipboard && navigator.clipboard.writeText(info.link).then(() => true).catch(() => false);
-    toast((ok ? '초대 링크를 클립보드에 복사했습니다 (지금 한 번만 표시 — 비밀번호처럼 다루세요):\n' : '초대 링크 (지금 한 번만 표시 — 비밀번호처럼 다루세요):\n') + info.link + `\n${readOnly ? '읽기전용' : '읽기/쓰기'} · ${info.one_time ? '1회용' : '다회용'} · 만료 ${info.expires_at ? new Date(info.expires_at*1000).toLocaleString('ko-KR', {hour12:false}) : '없음'}`, false);
+    let copied = false;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(info.link);
+        copied = true;
+      }
+    } catch {
+      // Clipboard access can be denied even after the invite was created.
+    }
+    const message = copied ? '초대 링크를 클립보드에 복사했습니다' : '초대 링크를 직접 복사하세요';
+    toast(`${message} (지금 한 번만 표시 — 비밀번호처럼 다루세요):\n${info.link}\n${readOnly ? '읽기전용' : '읽기/쓰기'} · ${info.one_time ? '1회용' : '다회용'} · 만료 ${info.expires_at ? new Date(info.expires_at*1000).toLocaleString('ko-KR', {hour12:false}) : '없음'}`, false);
+    if (!copied) document.getElementById('toast').classList.add('manual');
     poll();
   } catch (e) { toast('초대 링크 생성 실패: ' + e.message, true); }
 }
@@ -545,6 +837,7 @@ async function restoreVersion(folderId, path, versionId) {
   catch (e) { toast('복원 실패: ' + e.message, true); }
 }
 
+navigate();
 poll();
 setInterval(poll, 2000);
 </script>

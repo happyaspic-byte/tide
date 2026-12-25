@@ -77,6 +77,15 @@ fn in_cooldown(node: &Node, addr: &str) -> bool {
     }
 }
 
+// Discovery is a replaceable snapshot, not a source of permanent manual peers.
+fn add_online_peers(set: &mut HashSet<String>, snapshot: &DiscoverySnapshot) {
+    for peer in &snapshot.peers {
+        if peer.online {
+            set.insert(peer.address.clone());
+        }
+    }
+}
+
 fn dial_candidates(node: &Node) -> Vec<String> {
     let mut set: HashSet<String> = HashSet::new();
     for a in &node.config().manual_peers {
@@ -98,6 +107,7 @@ fn dial_candidates(node: &Node) -> Vec<String> {
     for a in node.inner.extra_addresses.lock().unwrap().iter() {
         set.insert(a.clone());
     }
+    add_online_peers(&mut set, &node.inner.discovery.lock().unwrap());
     if let Some(me) = node.listen_addr() {
         set.remove(&me.to_string());
     }
@@ -543,14 +553,6 @@ pub(crate) async fn discovery_loop(node: Node) {
                         tide_net::discovery::parse_tailscale_status(&text, config.tailscale_port);
                     let self_addr =
                         tide_net::discovery::parse_tailscale_self(&text, config.tailscale_port);
-                    {
-                        let mut extra = node.inner.extra_addresses.lock().unwrap();
-                        for p in &peers {
-                            if p.online {
-                                extra.insert(p.address.clone());
-                            }
-                        }
-                    }
                     let manual = config.manual_peers.clone();
                     *snap = DiscoverySnapshot {
                         tailscale_available: true,
@@ -603,5 +605,35 @@ pub(crate) async fn discovery_loop(node: Node) {
             }
             _ = tokio::time::sleep(interval) => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discovery_churn_retains_manual_overlap_only() {
+        let manual = HashSet::from(["100.64.0.1:42".to_string()]);
+        let candidates = |snapshot: &DiscoverySnapshot| {
+            let mut set = manual.clone();
+            add_online_peers(&mut set, snapshot);
+            set
+        };
+        let mut snapshot = DiscoverySnapshot {
+            peers: tide_net::discovery::parse_tailscale_status(
+                r#"{"Peer":{"a":{"Online":true,"TailscaleIPs":["100.64.0.1"]},
+                            "b":{"Online":true,"TailscaleIPs":["100.64.0.2"]}}}"#,
+                42,
+            ),
+            ..Default::default()
+        };
+        assert!(candidates(&snapshot).contains("100.64.0.2:42"));
+        for peer in &mut snapshot.peers {
+            peer.online = false;
+        }
+        assert_eq!(candidates(&snapshot), manual);
+        snapshot.peers.clear();
+        assert_eq!(candidates(&snapshot), manual);
     }
 }

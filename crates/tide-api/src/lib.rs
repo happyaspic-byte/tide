@@ -106,6 +106,7 @@ pub fn router(node: Node, api_token: Option<String>) -> Router {
         .route("/folders/:id/files", get(list_files))
         .route("/folders/:id/rescan", post(rescan_folder))
         .route("/folders/:id/gc", post(collect_garbage))
+        .route("/folders/:id/integrity", post(check_integrity))
         .route("/folders/:id/confirm-deletes", post(confirm_mass_delete))
         .route("/folders/:id/options", put(set_options))
         .route("/folders/:id/history", get(list_history))
@@ -246,6 +247,13 @@ async fn collect_garbage(
     Json(request): Json<GcRequest>,
 ) -> ApiResult<Json<tide_node::GcReport>> {
     Ok(Json(s.node.collect_garbage(&id, request.apply).await?))
+}
+
+async fn check_integrity(
+    State(s): State<AppState>,
+    AxPath(id): AxPath<String>,
+) -> ApiResult<Json<tide_node::IntegrityReport>> {
+    Ok(Json(s.node.check_integrity(&id).await?))
 }
 
 async fn rescan_folder(

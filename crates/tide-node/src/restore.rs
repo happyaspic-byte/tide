@@ -132,33 +132,55 @@ impl Node {
             device_id: self.device_id(),
             deleted: false,
             synced_hash: old.as_ref().and_then(|e| e.synced_hash.clone()),
+            ancestry: old.as_ref().map(Entry::child_ancestry).unwrap_or_default(),
         };
-        if trash.is_none() {
-            preserve_if_needed(self, folder, &entry, old.as_ref(), None)?;
-        }
-        staged.install(&target, trash.is_none(), |meta| {
-            entry.mtime_ms = mtime_ms(meta);
-            let db = self.inner.db.lock().unwrap();
-            let tx = db.conn().unchecked_transaction()?;
-            let (operation, event) = if let Some((trash_id, _)) = &trash {
-                db.put_manifest(&manifest)?;
-                db.remove_trash(*trash_id)?;
-                ("trash_restore", "trash_restored")
-            } else {
+        let checked = if trash.is_none() {
+            Some(preserve_if_needed(
+                self,
+                folder,
+                &entry,
+                old.as_ref(),
+                None,
+            )?)
+        } else {
+            None
+        };
+        staged.install(
+            &target,
+            &manifest,
+            checked
+                .as_ref()
+                .map(|c| c.replacement(self, id, &path, &target))
+                .transpose()?
+                .flatten(),
+            |meta, intent| {
+                entry.mtime_ms = mtime_ms(meta);
+                let db = self.inner.db.lock().unwrap();
+                let tx = db.conn().unchecked_transaction()?;
+                // A missing path can still have a live entry while deletion is on hold.
                 if let Some(old) = &old {
                     db.add_version(id, old, "before_restore", self.config().history_limit)?;
                 }
-                ("restore", "restore")
-            };
-            db.upsert_entry(id, &entry)?;
-            db.set_file_stamp(id, &path, &file_stamp(meta))?;
-            db.delete_partial(id, &path)?;
-            db.add_journal(id, &path, operation, Some(&entry.file_hash))?;
-            db.add_event(Some(id), event, &message)?;
-            self.note_readonly_changes(&db, folder, std::slice::from_ref(&entry.path))?;
-            tx.commit()?;
-            Ok(())
-        })?;
+                let (operation, event) = if let Some((trash_id, _)) = &trash {
+                    db.put_manifest(&manifest)?;
+                    db.remove_trash(*trash_id)?;
+                    ("trash_restore", "trash_restored")
+                } else {
+                    ("restore", "restore")
+                };
+                db.upsert_entry(id, &entry)?;
+                db.set_file_stamp(id, &path, &file_stamp(meta))?;
+                db.delete_partial(id, &path)?;
+                db.add_journal(id, &path, operation, Some(&entry.file_hash))?;
+                db.add_event(Some(id), event, &message)?;
+                self.note_readonly_changes(&db, folder, std::slice::from_ref(&entry.path))?;
+                if let Some(op) = intent {
+                    op.mark_committed(&db)?;
+                }
+                tx.commit()?;
+                Ok(())
+            },
+        )?;
         if let Some((_, blob)) = trash {
             if let Err(e) = fs::remove_file(&blob) {
                 tracing::warn!(?blob, "could not remove restored trash blob: {e}");

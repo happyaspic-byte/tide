@@ -41,6 +41,181 @@ pub fn file_stamp(meta: &std::fs::Metadata) -> String {
     }
 }
 
+#[test]
+fn rollback_keeps_a_concurrent_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("new");
+    let tmp = StagedFile::beside(&target);
+    std::fs::write(&tmp.0, b"incoming").unwrap();
+    let expected = tide_core::chunker::manifest_from_bytes(b"incoming", 1024);
+    let result: Result<()> = tmp.install(&target, &expected, None, |_, _| {
+        std::fs::write(&target, b"user edit").unwrap();
+        Err(TideError::input("commit failed"))
+    });
+    assert!(result.is_err());
+    assert_eq!(std::fs::read(target).unwrap(), b"user edit");
+}
+
+#[test]
+fn rollback_does_not_treat_an_early_edit_as_the_download() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("note");
+    let expected = tide_core::chunker::manifest_from_bytes(b"remote", 1024);
+    std::fs::write(&path, b"remote").unwrap();
+    let time = path.metadata().unwrap().modified().unwrap();
+    std::fs::write(&path, b"edited").unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(time)
+        .unwrap();
+    undo_install(&path, &path.metadata().unwrap(), &expected).unwrap();
+    assert_eq!(std::fs::read(path).unwrap(), b"edited");
+}
+
+pub(crate) fn sync_parent(_path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    if let Some(dir) = _path.parent() {
+        std::fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
+}
+
+/// Only publish a complete file. Never reserve the live name with an empty file.
+pub(crate) fn publish(from: &Path, target: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::fs::{renameat_with, RenameFlags, CWD};
+        renameat_with(CWD, from, CWD, target, RenameFlags::NOREPLACE)?;
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        std::fs::hard_link(from, target)?;
+        if let Err(e) = std::fs::remove_file(from) {
+            tracing::warn!(?from, "could not remove staging link: {e}");
+        }
+    }
+    Ok(())
+}
+
+fn isolate(target: &Path, backup: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        publish(target, backup)
+    }
+    #[cfg(not(target_os = "linux"))]
+    std::fs::rename(target, backup)
+}
+
+// Rename changes ctime. Compare stable identity and mtime, then verify bytes.
+fn same_revision(before: &std::fs::Metadata, after: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if before.dev() != after.dev() || before.ino() != after.ino() {
+            return false;
+        }
+    }
+    after.is_file()
+        && before.len() == after.len()
+        && before.modified().ok() == after.modified().ok()
+}
+
+pub(crate) struct Replacement<'a> {
+    pub node: &'a crate::Node,
+    pub folder: &'a str,
+    pub path: &'a str,
+    pub before: std::fs::Metadata,
+    pub hash: &'a str,
+    pub chunk_size: u32,
+}
+
+/// Unlike an assembly temp, the displaced file must never be deleted on error.
+pub(crate) struct Displaced<'a> {
+    target: &'a Path,
+    pub backup: PathBuf,
+    pub intent: crate::recovery::Intent<'a>,
+    stamp: String,
+}
+
+impl<'a> Replacement<'a> {
+    pub fn displace(self, target: &'a Path) -> Result<Displaced<'a>> {
+        // Without exclusive rename, require hard-link support before moving
+        // the original. Probe only private names, not the editor's inode.
+        #[cfg(not(target_os = "linux"))]
+        {
+            let probe = StagedFile::beside(target);
+            let link = StagedFile::beside(target);
+            std::fs::File::create_new(&probe.0)?;
+            std::fs::hard_link(&probe.0, &link.0)?;
+        }
+        let backup = StagedFile::beside(target).keep();
+        let intent = crate::recovery::Intent::begin(self.node, self.folder, self.path, &backup)?;
+        isolate(target, &backup)?;
+        let mut old = Displaced {
+            target,
+            backup,
+            intent,
+            stamp: String::new(),
+        };
+        sync_parent(target)?;
+        let meta = old.backup.symlink_metadata()?;
+        old.stamp = file_stamp(&meta);
+        if !same_revision(&self.before, &meta)
+            || tide_core::chunker::scan_file(&old.backup, self.chunk_size as usize, None)?.file_hash
+                != self.hash
+        {
+            return Err(TideError::input("displaced revision changed"));
+        }
+        old.check()?;
+        old.intent.set_stamp(&old.stamp);
+        Ok(old)
+    }
+}
+
+impl Displaced<'_> {
+    pub fn check(&self) -> Result<()> {
+        let meta = self.backup.symlink_metadata()?;
+        if !meta.is_file() || self.stamp != file_stamp(&meta) {
+            return Err(TideError::input("displaced file changed during commit"));
+        }
+        Ok(())
+    }
+
+    pub fn committed(mut self) {
+        self.intent.disarm();
+        if let Err(e) = self.intent.finalize(&self.backup) {
+            tracing::warn!(backup = ?self.backup, "committed cleanup deferred to startup: {e}");
+        }
+        self.backup.clear();
+    }
+}
+
+impl Drop for Displaced<'_> {
+    fn drop(&mut self) {
+        if self.backup.as_os_str().is_empty() {
+            return;
+        }
+        if let Err(e) = publish(&self.backup, self.target)
+            .map_err(TideError::from)
+            .and_then(|_| sync_parent(self.target))
+        {
+            self.intent.disarm();
+            tracing::error!(?self.backup, "rollback deferred to startup recovery: {e}");
+        }
+    }
+}
+
+fn retain_edit(target: &Path, from: &Path) {
+    let recovered = target.with_file_name(format!("tide-recovered-{}", random_hex(16)));
+    if let Err(e) = publish(from, &recovered) {
+        tracing::error!(?from, "retained concurrent edit in place: {e}");
+    } else {
+        tracing::warn!(?recovered, "preserved concurrent edit");
+    }
+}
+
 /// Same-directory staging makes the final rename atomic. Failed assembly
 /// and cancelled requests never leave a partially written user file.
 pub(crate) struct StagedFile(pub PathBuf);
@@ -62,6 +237,8 @@ impl StagedFile {
     pub fn snapshot(&self, from: &Path) -> Result<()> {
         if std::fs::hard_link(from, &self.0).is_err() {
             std::fs::copy(from, &self.0)?;
+            #[cfg(unix)]
+            std::fs::File::open(&self.0)?.sync_all()?;
         }
         Ok(())
     }
@@ -72,55 +249,69 @@ impl StagedFile {
     }
 
     /// Keep the previous bytes until the database transaction succeeds.
-    /// A hard link is cheap even when the old file is very large.
     pub fn install<T>(
         self,
         target: &Path,
-        replace: bool,
-        commit: impl FnOnce(&std::fs::Metadata) -> Result<T>,
+        expected: &tide_core::chunker::Manifest,
+        replace: Option<Replacement<'_>>,
+        commit: impl FnOnce(&std::fs::Metadata, Option<&crate::recovery::Intent<'_>>) -> Result<T>,
     ) -> Result<T> {
-        use std::fs;
-
-        let previous = match fs::symlink_metadata(target) {
-            Ok(meta) if replace && meta.is_file() => {
-                let backup = Self::beside(target);
-                backup.snapshot(target)?;
-                Some(backup)
-            }
-            Ok(_) => return Err(TideError::input("destination already exists")),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e.into()),
-        };
-        if previous.is_some() {
-            fs::rename(&self.0, target)?;
-        } else if fs::hard_link(&self.0, target).is_ok() {
-            // Unlink the temporary name before recording the change timestamp.
-            drop(self);
-        } else {
-            // A filesystem without hard links still needs a no-clobber check.
-            fs::File::create_new(target)?;
-            if let Err(e) = fs::rename(&self.0, target) {
-                let _ = fs::remove_file(target);
-                return Err(e.into());
-            }
+        let staged = self.0.symlink_metadata()?;
+        if !staged.is_file() {
+            return Err(TideError::input("invalid staged file"));
         }
-        let result = target
-            .metadata()
-            .map_err(TideError::from)
-            .and_then(|meta| commit(&meta));
-        if result.is_err() {
-            if let Some(previous) = previous {
-                if let Err(e) = fs::rename(&previous.0, target) {
-                    // Do not delete the only surviving backup if rollback itself fails.
-                    let retained = previous.keep();
-                    tracing::error!(?retained, "could not restore previous file: {e}");
-                }
-            } else if let Err(e) = fs::remove_file(target) {
-                tracing::error!(?target, "could not undo file installation: {e}");
+        let previous = replace.map(|r| r.displace(target)).transpose()?;
+        publish(&self.0, target)?;
+        self.keep();
+        let installed = target.symlink_metadata()?;
+        if !same_revision(&staged, &installed) {
+            return Err(TideError::input("destination changed during publication"));
+        }
+        let result = sync_parent(target).and_then(|_| {
+            if let Some(old) = &previous {
+                old.check()?;
             }
+            commit(&installed, previous.as_ref().map(|old| &old.intent))
+        });
+        if result.is_ok() {
+            if let Some(old) = previous {
+                old.committed();
+            }
+        } else if let Err(e) = undo_install(target, &installed, expected) {
+            tracing::warn!(?target, "could not undo file installation: {e}");
         }
         result
     }
+}
+
+/// Rollback has the same check-to-unlink race as replacement. Only discard
+/// bytes after moving them out of the editor's namespace and checking again.
+fn undo_install(
+    target: &Path,
+    installed: &std::fs::Metadata,
+    expected: &tide_core::chunker::Manifest,
+) -> Result<()> {
+    use tide_core::chunker::scan_file;
+    let unchanged =
+        || -> Result<bool> { Ok(file_stamp(installed) == file_stamp(&target.symlink_metadata()?)) };
+    if !unchanged()? {
+        return Ok(());
+    }
+    let undo = StagedFile::beside(target).keep();
+    isolate(target, &undo)?;
+    let matches = || -> Result<bool> {
+        let meta = undo.symlink_metadata()?;
+        Ok(same_revision(installed, &meta)
+            && scan_file(&undo, expected.chunk_size as usize, None)?.file_hash
+                == expected.file_hash
+            && file_stamp(&meta) == file_stamp(&undo.symlink_metadata()?))
+    };
+    if matches().unwrap_or(false) {
+        std::fs::remove_file(&undo)?;
+    } else if publish(&undo, target).is_err() {
+        retain_edit(target, &undo);
+    }
+    sync_parent(target)
 }
 
 pub fn set_mtime_ms(path: &Path, ms: i64) {
@@ -194,6 +385,135 @@ pub fn default_device_name(short_id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn publish_never_overwrites_a_late_save_or_creates_a_placeholder() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("note");
+        let missing = dir.path().join("missing");
+        assert!(publish(&missing, &target).is_err());
+        assert!(!target.exists());
+        std::fs::write(&target, b"editor").unwrap();
+        let staged = StagedFile::beside(&target);
+        std::fs::write(&staged.0, b"remote").unwrap();
+        assert!(publish(&staged.0, &target).is_err());
+        assert_eq!(std::fs::read(target).unwrap(), b"editor");
+    }
+
+    #[tokio::test]
+    async fn displacement_checks_bytes_and_replays_a_blocked_rollback() {
+        use std::fs;
+        use tide_core::{chunker, config::NodeConfig};
+        let dir = tempfile::tempdir().unwrap();
+        let handle = crate::Node::start(NodeConfig {
+            data_dir: dir.path().join("data"),
+            listen: "127.0.0.1:0".into(),
+            watch: false,
+            tailscale_discovery: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let root = dir.path().join("root");
+        let node = &handle.node;
+        let folder = node.add_folder(&root, None).await.unwrap();
+        let target = root.join("note");
+        fs::write(&target, b"first").unwrap();
+        let before = target.metadata().unwrap();
+        let expected = chunker::scan_file(&target, folder.chunk_size as usize, None).unwrap();
+        let replace = || Replacement {
+            node,
+            folder: &folder.id,
+            path: "note",
+            before: before.clone(),
+            hash: &expected.file_hash,
+            chunk_size: expected.chunk_size,
+        };
+        let incoming = StagedFile::beside(&target);
+        fs::write(&incoming.0, b"remote").unwrap();
+        let remote = chunker::manifest_from_bytes(b"remote", folder.chunk_size as usize);
+        let result: Result<()> = incoming.install(&target, &remote, Some(replace()), |_, _| {
+            assert_eq!(fs::read(&target).unwrap(), b"remote");
+            Err(TideError::input("database commit failed"))
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"first");
+
+        // Same inode, size and mtime as at the final preflight check.
+        fs::write(&target, b"saved").unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&target)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(before.modified().unwrap()))
+            .unwrap();
+        let incoming = StagedFile::beside(&target);
+        fs::write(&incoming.0, b"remote").unwrap();
+        assert!(incoming
+            .install(&target, &remote, Some(replace()), |_, _| Ok(()))
+            .is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"saved");
+        // A second save wins the pathname while a delete is in flight.
+        let actual = chunker::scan_file(&target, folder.chunk_size as usize, None).unwrap();
+        let delete = Replacement {
+            before: target.metadata().unwrap(),
+            hash: &actual.file_hash,
+            ..replace()
+        };
+        let previous = delete.displace(&target).unwrap();
+        fs::write(&target, b"second").unwrap();
+        drop(previous);
+        assert!(node.remove_folder(&folder.id).await.is_err());
+        crate::recovery::replay(node).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"second");
+        assert!(fs::read_dir(&root).unwrap().flatten().any(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("tide-recovered-")
+                && fs::read(e.path()).unwrap() == b"saved"
+        }));
+        // Simulate process exit between the index commit and backup cleanup.
+        for edited in [false, true] {
+            fs::write(&target, b"second").unwrap();
+            let m = chunker::scan_file(&target, folder.chunk_size as usize, None).unwrap();
+            let mut old = Replacement {
+                node,
+                folder: &folder.id,
+                path: "note",
+                before: target.metadata().unwrap(),
+                hash: &m.file_hash,
+                chunk_size: m.chunk_size,
+            }
+            .displace(&target)
+            .unwrap();
+            old.intent
+                .mark_committed(&node.inner.db.lock().unwrap())
+                .unwrap();
+            if edited {
+                fs::write(&old.backup, b"late write").unwrap();
+            }
+            old.intent.disarm();
+            old.backup.clear();
+            drop(old);
+            assert!(node.remove_folder(&folder.id).await.is_err());
+            crate::recovery::replay(node).unwrap();
+            assert!(!target.exists(), "committed deletion was undone");
+            assert_eq!(
+                fs::read_dir(&root)
+                    .unwrap()
+                    .flatten()
+                    .filter(|e| e
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("tide-recovered-")
+                        && fs::read(e.path()).unwrap() == b"late write")
+                    .count(),
+                usize::from(edited)
+            );
+        }
+        node.remove_folder(&folder.id).await.unwrap();
+        handle.stop().await;
+    }
 
     #[test]
     fn random_hex_len() {

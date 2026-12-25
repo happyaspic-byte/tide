@@ -51,9 +51,24 @@ export PATH="$PWD/target/release:$PATH"
 
 ---
 
+### Linux 설치와 업데이트
+
+Linux x86_64·aarch64에서는 배포 압축 파일과 `SHA256SUMS`가 있는 **신뢰할 수 있는 로컬 디렉터리**를 지정한다. 기본 설치 위치는 `~/.local`이다. 체크섬은 파일 손상을 감지하지만 배포자 신원을 보증하지 않는다. 다른 사용자가 쓸 수 있는 경로를 업데이트 채널로 지정하지 않는다.
+
+```sh
+python3 scripts/install.py ./dist
+python3 scripts/install.py ./dist --auto-update  # 다음 실행부터 시작할 때 업데이트 확인
+python3 scripts/install.py --disable-auto-update
+python3 scripts/install.py --rollback
+```
+
+업데이트할 때 현재 설치본이 손상됐으면 롤백 대상으로 지정하지 않는다. 이전 정상 버전이 있는 경우에만 해당 버전으로 복귀할 수 있다.
+
 ## 3. 빠른 시작 (2대)
 
 두 기기가 같은 Tailscale tailnet에 있고, 서로의 tailnet IP로 7654 포트에 닿는다고 가정한다. 데이터 디렉터리 기본값은 `~/.tide`(환경변수 `TIDE_DATA_DIR`).
+
+`serve --config`와 함께 지정할 때 데이터 디렉터리 우선순위는 `--data-dir`, `TIDE_DATA_DIR`, JSON의 `data_dir`, 기본값 순이다. 기존 기기의 ID와 이력을 유지하려면 같은 데이터 디렉터리를 사용한다.
 
 ```sh
 # 기기 A의 첫 번째 터미널에서 데몬 실행. 관리 API는 기본 루프백 주소를 유지한다.
@@ -119,6 +134,7 @@ GET  /api/folders/:id/files?limit=50&after=...&deleted=false
 POST /api/folders/:id/rescan {allow_mass_delete?}
 POST /api/folders/:id/confirm-deletes {revision?}
 POST /api/folders/:id/gc {apply?}
+POST /api/folders/:id/integrity
 PUT  /api/folders/:id/options    {selected_subpaths?, excludes?}
 GET  /api/folders/:id/history?path=…     POST /api/folders/:id/restore {path,version_id}
 POST /api/folders/:id/invite {read_only?,expires_in_secs?,one_time?}   ← 전체 링크는 이 응답에서 1회만
@@ -207,9 +223,25 @@ desktop.ini       ~$*               .Spotlight-V100   .fseventsd
 - 진행 중인 다운로드의 현재 병렬 피어 수는 `GET /api/status`의 `transfers[].parallel_peers`와 대시보드 전송 카드에 표시된다. 피어 제외는 이벤트 `swarm_peer_dropped`로 남는다.
 - [검증 기록](docs/VALIDATION.md)에 루프백 실측과 지연을 추가한 비교 결과가 있다.
 
+### 시간대별 대역폭과 선택 다운로드
+
+```sh
+tide serve --upload-limit-bps 1000000 --download-limit-bps 4000000 \
+  --bandwidth-schedule 22:00-06:00=500000:2000000
+```
+
+기기 전체 청크 전송에 적용한다. 단위는 바이트/초이며 0은 무제한이다. UTC 기준 `시작-종료=업로드:다운로드` 구간을 반복 지정한다. 저장된 구간은 `--clear-bandwidth-schedule`로 해제한다. 업로드 제한이 지나치게 낮으면 상대 기기의 청크 요청이 시간 초과될 수 있다.
+
+대시보드에서 상대 경로로 파일 다운로드를 요청하거나 개별 파일을 제외·재포함한다. 무결성 검사 결과에서 복구한 청크 수와 확인할 경로를 확인한다.
 ### 4.5 변경 전송과 디스크 관리
 
-최초 연결과 재연결 때는 512개씩 나눠 색인을 보낸다. 연결이 유지되는 동안에는 바뀐 경로만 전송한다. 하위 경로 선택이나 제외 규칙을 바꾼 경우 해당 폴더 색인을 다시 요청한다. `GET /api/status`의 `stats`에서 전송한 경로 수와 묶음 수(`index_entries_sent`, `index_batches_sent`), 검사한 파일 수(`files_examined`), 전체·증분 스캔 횟수(`full_scans`, `incremental_scans`) 누계를 확인할 수 있다.
+CLI는 폴더 등록과 무결성 검사에서 초기 검색이 끝날 때까지 120초 제한 없이 기다린다. 대규모 폴더에서 명령을 중단했다면 다시 등록하기 전에 `tide status`로 등록 여부를 확인한다.
+
+대용량 파일의 매니페스트는 여러 페이지로 나눠 전송한다. 기존 프레임 한도를 넘는 파일은 양쪽 기기를 모두 업데이트해야 한다. 연결이 끊기면 매니페스트는 처음부터 요청하고 검증된 파일 청크는 재사용한다.
+
+`.tideignore`를 읽을 수 없거나 제외 규칙이 잘못되면 규칙을 무시하는 대신 동기화를 보류한다. 권한이나 문법을 수정한 뒤 다시 검색한다.
+
+최초 연결 때는 512개씩 나눠 색인을 보낸다. 재연결 시 양쪽의 수신 확인 기록이 일치하면 변경분만 보낸다. 하위 경로 선택이나 제외 규칙을 바꾼 경우 해당 폴더 색인을 다시 요청한다. `GET /api/status`의 `stats`에서 전송한 경로 수와 묶음 수(`index_entries_sent`, `index_batches_sent`), 검사한 파일 수(`files_examined`), 전체·증분 스캔 횟수(`full_scans`, `incremental_scans`) 누계를 확인할 수 있다.
 
 ```sh
 tide folder gc Docs             # 정리할 수 있는 청크 수와 바이트 확인
@@ -335,9 +367,26 @@ python3 scripts/check_recovery.py --mib 256
 
 ---
 
+### 배포 전 검증
+
+`python3 scripts/soak.py --short --binary target/release/tide`로 로컬 세 기기의 오프라인 수정·재시작·삭제 결과를 확인한다. `--short`를 빼면 기본 24시간 시험이다. 이 시험은 실제 NAS·Windows·Tailscale 경로의 안정성 검증을 대체하지 않는다.
+
+GitHub Actions의 release 워크플로를 수동 실행하면 Linux와 Windows 패키지 및 체크섬만 만든다. 버전 태그 푸시는 공개 배포를 유발할 수 있다.
+### 무결성 검사
+
+`tidectl --json folder integrity Docs`에서 `Docs`를 검사할 폴더 이름으로 바꾼다. 현재 파일, 이력, 휴지통에서 참조하는 청크를 검사하며, 로컬 원본에서 검증한 데이터로 누락·손상된 청크를 자동 복구한다. 편집 중인 사용자 파일은 덮어쓰지 않는다. `repaired_chunks`는 복구한 수, `unrecoverable_chunks`는 복구하지 못한 수다.
+### 중단된 작업 복구
+
+미완료 복구 기록이 남은 폴더는 등록을 해제할 수 없다. Tide를 다시 시작해 복구한 뒤 해제한다. 이미 반영된 삭제는 되돌리지 않는다. 정리 전에 이전 파일에 추가 저장한 변경이 감지되면 `tide-recovered-<ID>`로 보존한다.
+
+기존 파일 교체나 원격 삭제 도중 프로세스가 종료되면 다음 시작 시 폴더 검색보다 먼저 복구한다. 원래 경로가 비어 있으면 이전 파일을 돌려놓고, 다른 내용이 있으면 현재 파일을 유지하고 이전 내용을 같은 디렉터리의 `tide-recovered-<ID>`에 보관한다. 복구 결과는 `file_recovered` 이벤트에서 확인한다. 복구 파일도 일반 파일처럼 동기화될 수 있다.
+
+청크 저장 중 공간이 부족하거나 쓰기가 실패하면 불완전한 청크를 게시하지 않는다. 저장장치 오류는 단순한 청크 누락과 구분한다. 복구에 필요한 저장소에 접근할 수 없으면 시작을 중단하므로 마운트와 권한을 확인하고 다시 시작한다. 전원 장애나 물리적 매체 손상까지 보장하지는 않는다.
 ## 9. 알려진 한계
 
-- 최초 연결과 재연결 때는 색인 전체를 다시 읽는다. 구형 피어는 연결 중에도 기존 방식으로 색인 전체를 전송할 수 있다.
+- 충돌 사본과 원격 삭제 시 휴지통에 보관하는 파일은 원본과 독립적으로 저장한다. 사본을 만들 공간이 부족하면 원본을 교체하거나 삭제하지 않는다. 보관 중 원본 변경을 감지하면 작업을 중단한다.
+
+- 구형 피어이거나 수신 확인 기록을 검증할 수 없으면 전체 색인을 다시 보낸다.
 - 전송·복원·정리 도중 같은 폴더의 다른 작업이 기다릴 수 있다. 청크 정리는 DB의 매니페스트·이벤트·저널이나 등록 해제한 폴더의 저장 디렉터리를 삭제하지 않는다.
 - 대량 삭제 가드는 기본적으로 파일 하나의 삭제를 보류하지 않는다. 정상적으로 전파된 삭제나 충돌에 대비해 별도 백업을 유지한다. 프로세스 강제 종료 시험은 전원 장애나 디스크 손상 시험과 구분한다.
 - 폴더 키와 파일 메타데이터는 로컬 DB에 저장된다. 청크 암호화의 중복 노출 특성과 키 관리에 대해서는 §5를 참고한다.

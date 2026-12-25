@@ -49,6 +49,14 @@ async fn json_commands_return_structured_api_results() {
         run(&["folder", "files", "Docs"])["files"][0]["path"],
         "file.txt"
     );
+    let store = handle.node.chunk_store(add["id"].as_str().unwrap());
+    let hash = tide_core::crypto::blake3_hex(b"abc");
+    let chunk = store.root().join(&hash[..2]).join(&hash);
+    std::fs::write(&chunk, b"bad").unwrap();
+    let report = run(&["folder", "integrity", "Docs"]);
+    assert_eq!(report["repaired_chunks"], 1);
+    assert_eq!(report["damaged_files"][0], "file.txt");
+    assert_eq!(run(&["folder", "integrity", short])["corrupt_chunks"], 0);
     assert_eq!(run(&["folder", "gc", "Docs"])["dry_run"], true);
     assert_eq!(
         run(&["folder", "gc", "Docs", "--apply"])["removed_chunks"],

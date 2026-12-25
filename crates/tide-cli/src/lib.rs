@@ -40,7 +40,7 @@ struct Cli {
 #[derive(Subcommand, Debug)]
 enum Cmd {
     /// 데몬 실행 (피어 리스너 + REST API + 웹 대시보드)
-    Serve(ServeArgs),
+    Serve(Box<ServeArgs>),
     /// 전체 상태 (기기·폴더·피어·전송·발견)
     Status,
     /// 기기 신원
@@ -146,6 +146,32 @@ struct ServeArgs {
     /// 청크 크기 (bytes)
     #[arg(long)]
     chunk_size: Option<usize>,
+    /// 노드 전체 업로드 한도 (bytes/s, 0 = 무제한)
+    #[arg(long)]
+    upload_limit_bps: Option<u64>,
+    /// 노드 전체 다운로드 한도 (bytes/s, 0 = 무제한)
+    #[arg(long)]
+    download_limit_bps: Option<u64>,
+    /// 매일 UTC 시간대별 한도 교체 (여러 번 지정 가능, 예: 22:00-06:00=100000:200000)
+    #[arg(long, value_name = "HH:MM-HH:MM=UP:DOWN")]
+    bandwidth_schedule: Vec<tide_core::config::BandwidthWindow>,
+    /// 저장된 시간대별 한도 삭제
+    #[arg(long, conflicts_with = "bandwidth_schedule")]
+    clear_bandwidth_schedule: bool,
+}
+
+impl ServeArgs {
+    fn apply_limits(&self, cfg: &mut NodeConfig) {
+        if let Some(rate) = self.upload_limit_bps {
+            cfg.upload_limit_bps = rate;
+        }
+        if let Some(rate) = self.download_limit_bps {
+            cfg.download_limit_bps = rate;
+        }
+        if self.clear_bandwidth_schedule || !self.bandwidth_schedule.is_empty() {
+            cfg.bandwidth_schedule.clone_from(&self.bandwidth_schedule);
+        }
+    }
 }
 
 #[derive(Subcommand, Debug)]
@@ -167,6 +193,8 @@ enum FolderCmd {
         #[arg(long)]
         apply: bool,
     },
+    /// 전체 무결성 검사 및 검증된 원본으로 청크 자동 복구 (로컬 파일은 유지)
+    Integrity { id: String },
     /// 다시 스캔
     Rescan {
         id: String,
@@ -233,7 +261,7 @@ enum RequestsCmd {
 pub async fn run() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
-        Cmd::Serve(args) => serve(args).await,
+        Cmd::Serve(args) => serve(*args).await,
         other => {
             let token = cli.api_token.as_deref();
             let out = client_command(&cli.api, token, other, cli.json).await?;
@@ -253,6 +281,88 @@ fn print_output(json_mode: bool, v: Value) -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn serve_limits_replace_persist_and_clear_windows() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = NodeConfig::load(dir.path()).unwrap();
+    let Cmd::Serve(args) = Cli::try_parse_from([
+        "tide",
+        "serve",
+        "--download-limit-bps",
+        "123",
+        "--bandwidth-schedule",
+        "22:00-02:00=100:200",
+        "--bandwidth-schedule",
+        "08:00-09:00=10:20",
+    ])
+    .unwrap()
+    .cmd
+    else {
+        unreachable!()
+    };
+    args.apply_limits(&mut cfg);
+    cfg.save().unwrap();
+    let mut cfg = NodeConfig::load(dir.path()).unwrap();
+    assert_eq!(cfg.bandwidth_at(0), (100, 200));
+    assert_eq!(cfg.bandwidth_at(480), (10, 20));
+    let Cmd::Serve(args) = Cli::try_parse_from(["tide", "serve", "--clear-bandwidth-schedule"])
+        .unwrap()
+        .cmd
+    else {
+        unreachable!()
+    };
+    args.apply_limits(&mut cfg);
+    assert_eq!(cfg.bandwidth_at(0), (0, 123));
+}
+
+#[test]
+fn serve_data_dir_overrides_explicit_config() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = tmp.path().join("custom.json");
+    let selected = tmp.path().join("chosen");
+    let Cmd::Serve(mut args) = Cli::try_parse_from([
+        "tide",
+        "serve",
+        "--config",
+        cfg.to_str().unwrap(),
+        "--data-dir",
+        selected.to_str().unwrap(),
+    ])
+    .unwrap()
+    .cmd
+    else {
+        unreachable!()
+    };
+    for text in ["{}", r#"{"data_dir":"from-json"}"#] {
+        std::fs::write(&cfg, text).unwrap();
+        assert_eq!(args.load_config().unwrap().data_dir, selected);
+    }
+    args.data_dir = None;
+    assert_eq!(
+        args.load_config().unwrap().data_dir,
+        PathBuf::from("from-json")
+    );
+}
+
+impl ServeArgs {
+    fn load_config(&self) -> Result<NodeConfig> {
+        let mut config = if let Some(path) = &self.config {
+            let text = std::fs::read_to_string(path)
+                .with_context(|| format!("설정 파일을 읽을 수 없습니다: {}", path.display()))?;
+            serde_json::from_str::<NodeConfig>(&text).context("설정 파일 파싱 실패")?
+        } else {
+            let dir = self.data_dir.clone().unwrap_or_else(default_data_dir);
+            let mut cfg = NodeConfig::load(&dir)?;
+            cfg.data_dir = dir;
+            return Ok(cfg);
+        };
+        if let Some(dir) = &self.data_dir {
+            config.data_dir.clone_from(dir);
+        }
+        Ok(config)
+    }
+}
+
 async fn serve(args: ServeArgs) -> Result<()> {
     // Logging
     let filter = std::env::var("RUST_LOG").unwrap_or_else(|_| "info".to_string());
@@ -260,17 +370,8 @@ async fn serve(args: ServeArgs) -> Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
         .try_init();
 
-    let data_dir = args.data_dir.clone().unwrap_or_else(default_data_dir);
-    let mut config = if let Some(cfg_path) = &args.config {
-        let text = std::fs::read_to_string(cfg_path)
-            .with_context(|| format!("설정 파일을 읽을 수 없습니다: {}", cfg_path.display()))?;
-        serde_json::from_str::<NodeConfig>(&text).context("설정 파일 파싱 실패")?
-    } else {
-        NodeConfig::load(&data_dir)?
-    };
-    if args.config.is_none() {
-        config.data_dir = data_dir.clone();
-    }
+    let mut config = args.load_config()?;
+    args.apply_limits(&mut config);
     if let Some(l) = args.listen {
         config.listen = l;
     }
@@ -639,6 +740,34 @@ async fn client_command(
                 let fid = resolve_folder(api, token, &id)?;
                 response!("DELETE", &format!("/folders/{fid}"), None);
                 Ok(Value::String(format!("폴더 제거됨: {fid}")))
+            }
+            FolderCmd::Integrity { id } => {
+                let fid = resolve_folder(api, token, &id)?;
+                let report = response!("POST", &format!("/folders/{fid}/integrity"), None);
+                let mut lines = vec![format!(
+                    "파일 {}개 · 청크 {}개 검사 · 누락 {}개 · 손상 {}개 · 읽기 실패 {}개 · 복구 {}개 · 미복구 {}개",
+                    report["checked_files"],
+                    report["checked_chunks"],
+                    report["missing_chunks"],
+                    report["corrupt_chunks"],
+                    report["unreadable_chunks"],
+                    report["repaired_chunks"],
+                    report["unrecoverable_chunks"]
+                )];
+                for (key, label) in [
+                    ("changed_files", "원본 변경"),
+                    ("unavailable_files", "원본 확인 불가"),
+                    ("invalid_manifests", "매니페스트 오류"),
+                    ("damaged_files", "검사 시 손상"),
+                    ("unrecoverable_files", "복구 불가"),
+                ] {
+                    if let Some(paths) = report[key].as_array() {
+                        for path in paths {
+                            lines.push(format!("  {label}: {path}"));
+                        }
+                    }
+                }
+                Ok(Value::String(lines.join("\n")))
             }
             FolderCmd::Gc { id, apply } => {
                 let fid = resolve_folder(api, token, &id)?;

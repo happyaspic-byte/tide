@@ -109,7 +109,8 @@ def node(binary, root, name, rtt_ms=0):
 @contextlib.contextmanager
 def serve(binary, root, name, address, advertised, port):
     cmd = [
-        str(binary.resolve()),
+        # The installed launcher selects tide or tidectl from its symlink name.
+        str(binary.absolute()),
         "serve",
         "--data-dir",
         str(root / name),

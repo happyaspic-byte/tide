@@ -5,7 +5,7 @@
 //! nonce. Everything after that is `Wire` frames.
 
 use serde::{Deserialize, Serialize};
-use tide_core::chunker::Manifest;
+use tide_core::chunker::{self, Manifest};
 use tide_core::db::Entry;
 use tide_core::error::{Result, TideError};
 use tide_core::identity::{verify_signature, Identity};
@@ -24,6 +24,9 @@ pub struct EntryWire {
     pub device_id: String,
     pub deleted: bool,
     pub synced_hash: Option<String>,
+    // Keep v1's fixed entry layout. Frames carry clocks after the entire batch.
+    #[serde(skip)]
+    pub ancestry: tide_core::db::Ancestry,
 }
 
 impl From<&Entry> for EntryWire {
@@ -37,6 +40,23 @@ impl From<&Entry> for EntryWire {
             device_id: e.device_id.clone(),
             deleted: e.deleted,
             synced_hash: e.synced_hash.clone(),
+            ancestry: e.ancestry.clone(),
+        }
+    }
+}
+
+impl From<Entry> for EntryWire {
+    fn from(e: Entry) -> Self {
+        Self {
+            path: e.path,
+            file_hash: e.file_hash,
+            size: e.size,
+            mtime_ms: e.mtime_ms,
+            version: e.version,
+            device_id: e.device_id,
+            deleted: e.deleted,
+            synced_hash: e.synced_hash,
+            ancestry: e.ancestry,
         }
     }
 }
@@ -52,6 +72,7 @@ impl From<&EntryWire> for Entry {
             device_id: e.device_id.clone(),
             deleted: e.deleted,
             synced_hash: e.synced_hash.clone(),
+            ancestry: e.ancestry.clone(),
         }
     }
 }
@@ -229,11 +250,145 @@ pub enum Wire {
     WriteDecision(WireWriteDecision),
     Ping,
     Pong,
+    // Encoded as v1 Ping/Pong with optional trailers by write_frame. A probe
+    // has no next token. A first page has no previous token.
+    IndexPing {
+        folder_id: String,
+        previous: Option<[u8; 32]>,
+        next: Option<[u8; 32]>,
+    },
+    IndexPong([u8; 32]),
+    // Offset zero advertises paging via a v1 NeedManifest trailer. Only send
+    // nonzero offsets after receiving a ManifestPage from this peer.
+    NeedManifestPage {
+        req_id: u64,
+        folder_id: String,
+        file_hash: String,
+        offset: u32,
+    },
+    ManifestPage {
+        req_id: u64,
+        page: ManifestPage,
+    },
 }
 
+// v1 fixed-width bincode: tag, request ID, Some, file hash string, size,
+// chunk size, vector length, then a length and 64 hex bytes per hash.
+pub fn needs_manifest_pages(m: &Manifest) -> bool {
+    const HEADER: usize = 4 + 8 + 1 + 8 + 64 + 8 + 4 + 8;
+    m.chunks.len() > (MAX_FRAME_LEN - HEADER) / (8 + 64)
+}
+
+const PAGE_CHUNKS: usize = 16_384;
+
+/// Fixed-size pages except for the tail. Offsets count hashes, not bytes.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ManifestPage {
+    file_hash: [u8; 32],
+    size: u64,
+    chunk_size: u32,
+    total: u32,
+    offset: u32,
+    hashes: Vec<u8>,
+}
+
+impl ManifestPage {
+    pub fn new(m: &Manifest, offset: u32) -> Result<Self> {
+        let start = offset as usize;
+        if m.chunks.len() > chunker::MAX_CHUNKS
+            || start >= m.chunks.len()
+            || !start.is_multiple_of(PAGE_CHUNKS)
+        {
+            return Err(TideError::protocol("invalid manifest page range"));
+        }
+        let chunks = &m.chunks[start..m.chunks.len().min(start + PAGE_CHUNKS)];
+        let mut file_hash = [0; 32];
+        hex::decode_to_slice(&m.file_hash, &mut file_hash)
+            .map_err(|_| TideError::corrupt("invalid manifest hash"))?;
+        let mut hashes = vec![0; chunks.len() * 32];
+        for (hash, out) in chunks.iter().zip(hashes.as_chunks_mut::<32>().0) {
+            hex::decode_to_slice(hash, out)
+                .map_err(|_| TideError::corrupt("invalid manifest chunk hash"))?;
+        }
+        Ok(Self {
+            file_hash,
+            size: m.size,
+            chunk_size: m.chunk_size,
+            total: m.chunks.len() as u32,
+            offset,
+            hashes,
+        })
+    }
+
+    pub fn is_last(&self) -> bool {
+        self.offset as usize + self.hashes.len() / 32 == self.total as usize
+    }
+
+    /// Append only the expected page. The caller must validate the completed root.
+    pub fn append_to(&self, m: &mut Manifest) -> Result<bool> {
+        let start = m.chunks.len();
+        let total = self.total as usize;
+        if total > chunker::MAX_CHUNKS
+            || start >= total
+            || start != self.offset as usize
+            || !start.is_multiple_of(PAGE_CHUNKS)
+            || self.hashes.len() != (total - start).min(PAGE_CHUNKS) * 32
+            || self.size != m.size
+            || hex::encode(self.file_hash) != m.file_hash
+            || (start != 0 && self.chunk_size != m.chunk_size)
+            || !(chunker::MIN_CHUNK_SIZE..=chunker::MAX_CHUNK_SIZE)
+                .contains(&(self.chunk_size as usize))
+            || self.size.div_ceil(self.chunk_size as u64) != self.total as u64
+        {
+            return Err(TideError::protocol("invalid or out-of-order manifest page"));
+        }
+        m.chunk_size = self.chunk_size;
+        m.chunks
+            .extend(self.hashes.as_chunks::<32>().0.iter().map(hex::encode));
+        Ok(m.chunks.len() == total)
+    }
+}
+
+const ANCESTRY_TRAILER: &[u8] = b"tide-ancestry-1";
+const INDEX_TRAILER: &[u8] = b"tide-index-1";
+const MANIFEST_TRAILER: &[u8] = b"tide-manifest-pages-1";
+
 pub async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, msg: &Wire) -> Result<()> {
-    let bytes = bincode::serialize(msg)
+    // v1 bincode::deserialize ignores trailing bytes within the length prefix.
+    // A plain Pong grants flow control only, never permission to skip rows.
+    let base = match msg {
+        Wire::IndexPing { .. } => &Wire::Ping,
+        Wire::IndexPong(_) => &Wire::Pong,
+        Wire::NeedManifestPage {
+            req_id,
+            folder_id,
+            file_hash,
+            offset: 0,
+        } => &Wire::NeedManifest {
+            req_id: *req_id,
+            folder_id: folder_id.clone(),
+            file_hash: file_hash.clone(),
+        },
+        _ => msg,
+    };
+    let mut bytes = bincode::serialize(base)
         .map_err(|e| TideError::protocol(format!("serialize frame: {e}")))?;
+    if matches!(msg, Wire::NeedManifestPage { offset: 0, .. }) {
+        bytes.extend_from_slice(MANIFEST_TRAILER);
+    } else if matches!(msg, Wire::IndexPing { .. } | Wire::IndexPong(_)) {
+        bytes.extend_from_slice(INDEX_TRAILER);
+        bincode::serialize_into(&mut bytes, msg)
+            .map_err(|e| TideError::protocol(format!("serialize index trailer: {e}")))?;
+    }
+    if let Wire::Entries { entries, .. } = msg {
+        if entries.iter().any(|e| !e.ancestry.is_empty()) {
+            bytes.extend_from_slice(ANCESTRY_TRAILER);
+            for entry in entries {
+                bincode::serialize_into(&mut bytes, &entry.ancestry)
+                    .map_err(|e| TideError::protocol(format!("serialize ancestry: {e}")))?;
+            }
+        }
+    }
     if bytes.len() > MAX_FRAME_LEN {
         return Err(TideError::protocol(format!(
             "frame too large: {} bytes",
@@ -260,14 +415,241 @@ pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> Result<Option<Wire>>
     }
     let mut buf = vec![0u8; len];
     r.read_exact(&mut buf).await?;
-    let msg: Wire = bincode::deserialize(&buf)
+    let mut msg: Wire = bincode::deserialize(&buf)
         .map_err(|e| TideError::protocol(format!("deserialize frame: {e}")))?;
+    if matches!(msg, Wire::Entries { .. }) {
+        let end = bincode::serialized_size(&msg)
+            .map_err(|e| TideError::protocol(format!("measure entries: {e}")))?
+            as usize;
+        if let (Wire::Entries { entries, .. }, Some(mut rest)) =
+            (&mut msg, buf[end..].strip_prefix(ANCESTRY_TRAILER))
+        {
+            for entry in entries {
+                // Check for duplicate keys before advancing by the decoded
+                // map size. Never trust a row count to index the frame.
+                let count: u64 = bincode::deserialize(rest)
+                    .map_err(|e| TideError::protocol(format!("read ancestry count: {e}")))?;
+                entry.ancestry = bincode::deserialize(rest)
+                    .map_err(|e| TideError::protocol(format!("deserialize ancestry: {e}")))?;
+                if entry.ancestry.len() as u64 != count
+                    || entry.ancestry.values().any(|&v| v > entry.version)
+                {
+                    return Err(TideError::protocol("invalid ancestry"));
+                }
+                let size = bincode::serialized_size(&entry.ancestry)
+                    .map_err(|e| TideError::protocol(format!("measure ancestry: {e}")))?;
+                rest = &rest[size as usize..];
+            }
+            if !rest.is_empty() {
+                return Err(TideError::protocol("unexpected ancestry data"));
+            }
+        }
+    }
+    if let Wire::NeedManifest {
+        req_id,
+        folder_id,
+        file_hash,
+    } = msg
+    {
+        // Check the exact extension boundary, not a suffix inside either string.
+        // v1 encodes the tag, request ID and two fixed-width string lengths.
+        let end = 4 + 8 + 8 + folder_id.len() + 8 + file_hash.len();
+        return Ok(Some(if buf.get(end..) == Some(MANIFEST_TRAILER) {
+            Wire::NeedManifestPage {
+                req_id,
+                folder_id,
+                file_hash,
+                offset: 0,
+            }
+        } else {
+            Wire::NeedManifest {
+                req_id,
+                folder_id,
+                file_hash,
+            }
+        }));
+    }
+    if matches!(msg, Wire::Ping | Wire::Pong) {
+        // Unit enum variants consist solely of the v1 fixed-width u32 tag.
+        if let Some(extra) = buf[4..].strip_prefix(INDEX_TRAILER) {
+            match (&msg, bincode::deserialize::<Wire>(extra)) {
+                (Wire::Ping, Ok(ext @ Wire::IndexPing { .. }))
+                | (Wire::Pong, Ok(ext @ Wire::IndexPong(_))) => return Ok(Some(ext)),
+                _ => {} // Unknown extension: ordinary v1 barrier.
+            }
+        }
+    }
     Ok(Some(msg))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn v1_entries_stay_aligned_with_and_without_ancestry() {
+        let mut first = EntryWire {
+            path: "one".into(),
+            file_hash: "12".repeat(32),
+            size: 1,
+            mtime_ms: 0,
+            version: 3,
+            device_id: "ab".repeat(32),
+            deleted: false,
+            synced_hash: None,
+            ancestry: Default::default(),
+        };
+        let mut second = first.clone();
+        second.path = "two".into();
+        first.ancestry.insert("cd".repeat(32), 2);
+        let batch = Wire::Entries {
+            folder_id: "f".into(),
+            entries: vec![first.clone(), second.clone()],
+        };
+        let mut bytes = Vec::new();
+        write_frame(&mut bytes, &batch).await.unwrap();
+        let legacy: Wire = bincode::deserialize(&bytes[4..]).unwrap();
+        let Wire::Entries { entries, .. } = legacy else {
+            panic!()
+        };
+        assert!(entries[0].ancestry.is_empty());
+        assert_eq!(entries[1], second);
+        let Some(Wire::Entries { entries, .. }) = read_frame(&mut &bytes[..]).await.unwrap() else {
+            panic!()
+        };
+        assert_eq!(entries, [first, second.clone()]);
+        let old = bincode::serialize(&batch).unwrap();
+        let mut frame = (old.len() as u32).to_be_bytes().to_vec();
+        frame.extend_from_slice(&old);
+        let Some(Wire::Entries { entries, .. }) = read_frame(&mut &frame[..]).await.unwrap() else {
+            panic!()
+        };
+        assert!(entries[0].ancestry.is_empty());
+        assert_eq!(entries[1], second);
+    }
+    #[tokio::test]
+    async fn manifest_capability_is_optional_and_outside_v1_fields() {
+        let hash = "ab".repeat(32);
+        let request = Wire::NeedManifestPage {
+            req_id: 7,
+            folder_id: "folder".into(),
+            file_hash: hash.clone(),
+            offset: 0,
+        };
+        let mut bytes = Vec::new();
+        write_frame(&mut bytes, &request).await.unwrap();
+        assert!(matches!(
+            bincode::deserialize::<Wire>(&bytes[4..]).unwrap(),
+            Wire::NeedManifest { req_id: 7, folder_id, file_hash }
+                if folder_id == "folder" && file_hash == hash
+        ));
+        assert!(matches!(
+            read_frame(&mut bytes.as_slice()).await.unwrap(),
+            Some(Wire::NeedManifestPage {
+                req_id: 7,
+                offset: 0,
+                ..
+            })
+        ));
+        *bytes.last_mut().unwrap() ^= 1;
+        assert!(matches!(
+            read_frame(&mut bytes.as_slice()).await.unwrap(),
+            Some(Wire::NeedManifest { req_id: 7, .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn manifest_pages_roundtrip_100_gib_with_bounded_binary_frames() {
+        let size = 100_u64 << 30;
+        let chunks: Vec<_> = (0..409_600).map(|i| format!("{i:064x}")).collect();
+        let source = Manifest {
+            file_hash: chunker::hash_manifest(size, &chunks),
+            size,
+            chunk_size: chunker::DEFAULT_CHUNK_SIZE as u32,
+            chunks,
+        };
+        assert!(needs_manifest_pages(&source));
+        let mut received = Manifest {
+            file_hash: source.file_hash.clone(),
+            size,
+            chunk_size: 0,
+            chunks: Vec::new(),
+        };
+        loop {
+            let offset = received.chunks.len() as u32;
+            let page = ManifestPage::new(&source, offset).unwrap();
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &Wire::ManifestPage { req_id: 1, page })
+                .await
+                .unwrap();
+            assert!(bytes.len() <= PAGE_CHUNKS * 32 + 128);
+            let Some(Wire::ManifestPage { page, .. }) =
+                read_frame(&mut bytes.as_slice()).await.unwrap()
+            else {
+                panic!("missing manifest page");
+            };
+            if page.append_to(&mut received).unwrap() {
+                break;
+            }
+        }
+        chunker::validate_manifest(&received).unwrap();
+        assert!(received == source);
+    }
+
+    #[test]
+    fn manifest_page_rejects_bad_order_limits_and_corruption() {
+        let source = chunker::manifest_from_bytes(b"test", 1024);
+        assert!(!needs_manifest_pages(&source));
+        let mut target = source.clone();
+        target.chunks.clear();
+        let mut page = ManifestPage::new(&source, 0).unwrap();
+        page.offset = 1;
+        assert!(page.append_to(&mut target).is_err());
+        page.offset = 0;
+        page.total = chunker::MAX_CHUNKS as u32 + 1;
+        assert!(page.append_to(&mut target).is_err());
+        page.total = 1;
+        page.hashes.pop();
+        assert!(page.append_to(&mut target).is_err());
+        page.hashes.push(0);
+        page.hashes[0] ^= 1;
+        assert!(page.append_to(&mut target).unwrap());
+        assert!(chunker::validate_manifest(&target).is_err());
+    }
+
+    #[tokio::test]
+    async fn index_barriers_are_legacy_ping_pong_and_keep_frame_alignment() {
+        let mut bytes = Vec::new();
+        write_frame(
+            &mut bytes,
+            &Wire::IndexPing {
+                folder_id: "f".into(),
+                previous: None,
+                next: Some([1; 32]),
+            },
+        )
+        .await
+        .unwrap();
+        write_frame(&mut bytes, &Wire::IndexPong([1; 32]))
+            .await
+            .unwrap();
+        let mut legacy = bytes.as_slice();
+        for ping in [true, false] {
+            let len = legacy.read_u32().await.unwrap() as usize;
+            let msg: Wire = bincode::deserialize(&legacy[..len]).unwrap();
+            assert!(matches!(
+                (ping, msg),
+                (true, Wire::Ping) | (false, Wire::Pong)
+            ));
+            legacy = &legacy[len..];
+        }
+        assert!(legacy.is_empty());
+        let mut reader = bytes.as_slice();
+        assert!(matches!(read_frame(&mut reader).await.unwrap(),
+            Some(Wire::IndexPing { next: Some(t), .. }) if t == [1; 32]));
+        assert!(matches!(read_frame(&mut reader).await.unwrap(),
+            Some(Wire::IndexPong(t)) if t == [1; 32]));
+    }
 
     #[tokio::test]
     async fn frame_roundtrip() {

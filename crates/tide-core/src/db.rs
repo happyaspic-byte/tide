@@ -47,6 +47,7 @@ CREATE TABLE IF NOT EXISTS files (
   device_id TEXT NOT NULL,
   deleted INTEGER NOT NULL DEFAULT 0,
   synced_hash TEXT,
+  ancestry TEXT,
   PRIMARY KEY (folder_id, path)
 );
 
@@ -78,6 +79,30 @@ END;
 INSERT INTO file_state(folder_id,path)
   SELECT folder_id,path FROM files f
   WHERE NOT EXISTS (SELECT 1 FROM file_state s WHERE s.folder_id=f.folder_id AND s.path=f.path);
+
+ -- A scan may commit additions before it approves deletions. When a file
+ -- becomes a directory, advance its live descendants past the tombstone.
+ -- The binary range [path+'/', path+'0') matches literal descendants only.
+ CREATE TRIGGER IF NOT EXISTS order_descendants AFTER INSERT ON file_state
+ WHEN EXISTS (SELECT 1 FROM files WHERE folder_id=NEW.folder_id AND path=NEW.path AND deleted=1)
+ BEGIN
+   INSERT INTO file_state(folder_id,path)
+    SELECT s.folder_id,s.path FROM file_state s
+    CROSS JOIN files f ON f.folder_id=s.folder_id AND f.path=s.path
+    WHERE s.folder_id=NEW.folder_id AND s.path>=NEW.path||'/' AND s.path<NEW.path||'0'
+      AND f.deleted=0
+     ON CONFLICT(folder_id,path) DO UPDATE SET seq=excluded.seq;
+ END;
+ -- Repair pre-existing inversions too. Only move forward, keeping stamps and
+ -- making the children visible even to cursors already partway through them.
+INSERT INTO file_state(folder_id,path)
+  SELECT DISTINCT s.folder_id,s.path FROM files p
+  JOIN file_state t ON t.folder_id=p.folder_id AND t.path=p.path
+  CROSS JOIN file_state s ON s.folder_id=p.folder_id AND s.path>=p.path||'/' AND s.path<p.path||'0'
+  CROSS JOIN files f ON f.folder_id=s.folder_id AND f.path=s.path
+  -- Filter sequence after the path range lookup, not via state_page.
+  WHERE p.deleted=1 AND f.deleted=0 AND s.seq+0<t.seq
+   ON CONFLICT(folder_id,path) DO UPDATE SET seq=excluded.seq;
 
 CREATE TABLE IF NOT EXISTS versions (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -133,6 +158,26 @@ CREATE TABLE IF NOT EXISTS folder_peers (
   added_at INTEGER NOT NULL,
   PRIMARY KEY (folder_id, device_id)
 );
+
+-- Both replicas must retain the same page token to resume. Only the sender
+-- stores a local sequence; zero denotes the incoming direction.
+CREATE TABLE IF NOT EXISTS index_receipts (
+  folder_id TEXT NOT NULL,
+  peer TEXT NOT NULL,
+  outgoing INTEGER NOT NULL,
+  seq INTEGER NOT NULL,
+  token BLOB NOT NULL,
+  PRIMARY KEY (folder_id, peer, outgoing)
+);
+CREATE TRIGGER IF NOT EXISTS forget_received_index AFTER DELETE ON files BEGIN
+  DELETE FROM index_receipts WHERE folder_id=OLD.folder_id AND outgoing=0;
+END;
+CREATE TRIGGER IF NOT EXISTS forget_peer_index AFTER DELETE ON folder_peers BEGIN
+  DELETE FROM index_receipts WHERE folder_id=OLD.folder_id AND peer=OLD.device_id;
+END;
+CREATE TRIGGER IF NOT EXISTS forget_folder_index AFTER DELETE ON folders BEGIN
+  DELETE FROM index_receipts WHERE folder_id=OLD.id;
+END;
 
 CREATE TABLE IF NOT EXISTS events (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -200,9 +245,33 @@ pub struct Entry {
     pub device_id: String,
     pub deleted: bool,
     pub synced_hash: Option<String>,
+    /// Highest parent revision seen per writer on this path, excluding this
+    /// revision itself. ACKs describe replication, never parentage.
+    #[serde(skip)]
+    pub ancestry: Ancestry,
 }
 
+// Equal-content convergence may teach a new parent without changing the
+// winning revision. Advance the delta cursor once, retaining the file stamp.
+// Install after migration so OLD.ancestry exists on legacy databases.
+const ANCESTRY_TRIGGER: &str = "
+CREATE TRIGGER IF NOT EXISTS file_ancestry_change AFTER UPDATE ON files
+WHEN OLD.ancestry IS NOT NEW.ancestry AND OLD.file_hash = NEW.file_hash
+ AND OLD.deleted = NEW.deleted AND OLD.version = NEW.version AND OLD.device_id = NEW.device_id
+BEGIN
+ INSERT INTO file_state(folder_id,path,stamp)
+ SELECT folder_id,path,stamp FROM file_state WHERE folder_id=NEW.folder_id AND path=NEW.path
+ ON CONFLICT(folder_id,path) DO UPDATE SET seq=excluded.seq;
+END;";
+
+pub type Ancestry = std::collections::BTreeMap<String, u64>;
 impl Entry {
+    pub fn child_ancestry(&self) -> Ancestry {
+        let mut clock = self.ancestry.clone();
+        clock.insert(self.device_id.clone(), self.version);
+        clock
+    }
+
     /// Local index matches the last synced state (nothing changed locally).
     pub fn locally_unchanged(&self) -> bool {
         self.synced_hash.as_deref() == Some(self.file_hash.as_str())
@@ -312,6 +381,16 @@ impl Db {
         let conn = Connection::open(path)?;
         let db = Self { conn };
         db.conn.execute_batch(SCHEMA)?;
+        let migrated: bool = db.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('files') WHERE name='ancestry')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !migrated {
+            db.conn
+                .execute_batch("ALTER TABLE files ADD COLUMN ancestry TEXT")?;
+        }
+        db.conn.execute_batch(ANCESTRY_TRIGGER)?;
         Ok(db)
     }
 
@@ -319,6 +398,7 @@ impl Db {
         let conn = Connection::open_in_memory()?;
         let db = Self { conn };
         db.conn.execute_batch(SCHEMA)?;
+        db.conn.execute_batch(ANCESTRY_TRIGGER)?;
         Ok(db)
     }
 
@@ -471,6 +551,16 @@ impl Db {
             device_id: r.get(5)?,
             deleted: r.get::<_, i64>(6)? != 0,
             synced_hash: r.get(7)?,
+            ancestry: match r.get::<_, Option<String>>(8)? {
+                None => Ancestry::new(),
+                Some(json) => serde_json::from_str(&json).map_err(|err| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        8,
+                        rusqlite::types::Type::Text,
+                        Box::new(err),
+                    )
+                })?,
+            },
         })
     }
 
@@ -478,7 +568,7 @@ impl Db {
         Ok(self
             .conn
             .prepare_cached(
-                "SELECT path, file_hash, size, mtime_ms, version, device_id, deleted, synced_hash FROM files WHERE folder_id = ?1 AND path = ?2")?.query_row(
+                "SELECT path, file_hash, size, mtime_ms, version, device_id, deleted, synced_hash, ancestry FROM files WHERE folder_id = ?1 AND path = ?2")?.query_row(
                 params![folder_id, path],
                 Self::row_to_entry,
             )
@@ -486,8 +576,11 @@ impl Db {
     }
 
     pub fn upsert_entry(&self, folder_id: &str, e: &Entry) -> Result<()> {
-        self.conn.prepare_cached("INSERT INTO files(folder_id, path, file_hash, size, mtime_ms, version, device_id, deleted, synced_hash)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+        let ancestry = (!e.ancestry.is_empty())
+            .then(|| serde_json::to_string(&e.ancestry))
+            .transpose()?;
+        self.conn.prepare_cached("INSERT INTO files(folder_id, path, file_hash, size, mtime_ms, version, device_id, deleted, synced_hash, ancestry)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(folder_id, path) DO UPDATE SET
                file_hash = excluded.file_hash,
                size = excluded.size,
@@ -495,7 +588,8 @@ impl Db {
                version = excluded.version,
                device_id = excluded.device_id,
                deleted = excluded.deleted,
-               synced_hash = excluded.synced_hash")?.execute(params![
+               synced_hash = excluded.synced_hash,
+               ancestry = excluded.ancestry")?.execute(params![
                 folder_id,
                 e.path,
                 e.file_hash,
@@ -504,9 +598,39 @@ impl Db {
                 to_i64(e.version),
                 e.device_id,
                 e.deleted as i64,
-                e.synced_hash
+                e.synced_hash,
+                ancestry
             ],
         )?;
+        Ok(())
+    }
+
+    pub fn index_receipt(
+        &self,
+        folder: &str,
+        peer: &str,
+        outgoing: bool,
+    ) -> Result<Option<(i64, [u8; 32])>> {
+        let row: Option<(i64, Vec<u8>)> = self.conn.prepare_cached(
+            "SELECT seq,token FROM index_receipts WHERE folder_id=?1 AND peer=?2 AND outgoing=?3
+             AND ((?3=0 AND seq=0) OR (?3=1 AND seq>0 AND seq <=
+               (SELECT max(seq) FROM file_state WHERE folder_id=?1)))",
+        )?.query_row(params![folder, peer, outgoing], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+        Ok(row.and_then(|(seq, token)| Some((seq, token.try_into().ok()?))))
+    }
+
+    /// Store zero for a received prefix, or the local end sequence for a sent prefix.
+    pub fn save_index_receipt(
+        &self,
+        folder: &str,
+        peer: &str,
+        seq: i64,
+        token: &[u8; 32],
+    ) -> Result<()> {
+        self.conn.prepare_cached(
+            "INSERT INTO index_receipts(folder_id,peer,outgoing,seq,token) VALUES(?1,?2,?3,?4,?5)
+             ON CONFLICT(folder_id,peer,outgoing) DO UPDATE SET seq=excluded.seq,token=excluded.token",
+        )?.execute(params![folder, peer, seq > 0, seq, token.as_slice()])?;
         Ok(())
     }
 
@@ -519,7 +643,7 @@ impl Db {
         limit: usize,
     ) -> Result<(i64, Vec<Entry>)> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT f.path,f.file_hash,f.size,f.mtime_ms,f.version,f.device_id,f.deleted,f.synced_hash,s.seq
+            "SELECT f.path,f.file_hash,f.size,f.mtime_ms,f.version,f.device_id,f.deleted,f.synced_hash,f.ancestry,s.seq
              FROM file_state s JOIN files f USING(folder_id,path)
              WHERE s.folder_id=?1 AND s.seq>?2 ORDER BY s.seq LIMIT ?3",
         )?;
@@ -528,7 +652,7 @@ impl Db {
         let mut cursor = after;
         while let Some(row) = rows.next()? {
             entries.push(Self::row_to_entry(row)?);
-            cursor = row.get(8)?;
+            cursor = row.get(9)?;
         }
         Ok((cursor, entries))
     }
@@ -551,11 +675,11 @@ impl Db {
 
     pub fn scan_entries(&self, folder_id: &str) -> Result<Vec<(Entry, Option<String>)>> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT f.path,f.file_hash,f.size,f.mtime_ms,f.version,f.device_id,f.deleted,f.synced_hash,s.stamp
+            "SELECT f.path,f.file_hash,f.size,f.mtime_ms,f.version,f.device_id,f.deleted,f.synced_hash,f.ancestry,s.stamp
              FROM files f LEFT JOIN file_state s USING(folder_id,path) WHERE f.folder_id=?1",
         )?;
         let rows = stmt.query_map([folder_id], |row| {
-            Ok((Self::row_to_entry(row)?, row.get(8)?))
+            Ok((Self::row_to_entry(row)?, row.get(9)?))
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -570,7 +694,7 @@ impl Db {
         deleted: Option<bool>,
     ) -> Result<Vec<Entry>> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT path,file_hash,size,mtime_ms,version,device_id,deleted,synced_hash
+            "SELECT path,file_hash,size,mtime_ms,version,device_id,deleted,synced_hash,ancestry
              FROM files WHERE folder_id=?1 AND path>?2 AND (?3 IS NULL OR deleted=?3)
              ORDER BY path LIMIT ?4",
         )?;
@@ -1293,6 +1417,32 @@ impl Db {
             .optional()?)
     }
 
+    /// Fetch one partial in path order without retaining earlier manifests.
+    pub fn next_partial(
+        &self,
+        folder_id: &str,
+        after: Option<&str>,
+    ) -> Result<Option<(String, String)>> {
+        let row = |r: &rusqlite::Row<'_>| Ok((r.get(0)?, r.get(1)?));
+        let result = match after {
+            None => self
+                .conn
+                .prepare_cached(
+                    "SELECT path, manifest_json FROM partials WHERE folder_id = ?1
+                     ORDER BY path LIMIT 1",
+                )?
+                .query_row(params![folder_id], row),
+            Some(path) => self
+                .conn
+                .prepare_cached(
+                    "SELECT path, manifest_json FROM partials WHERE folder_id = ?1 AND path > ?2
+                     ORDER BY path LIMIT 1",
+                )?
+                .query_row(params![folder_id, path], row),
+        };
+        Ok(result.optional()?)
+    }
+
     pub fn list_partials(&self, folder_id: &str) -> Result<Vec<(String, String)>> {
         let mut stmt = self.conn.prepare(
             "SELECT path, manifest_json FROM partials WHERE folder_id = ?1 ORDER BY path",
@@ -1347,6 +1497,7 @@ mod tests {
             device_id: "dev".into(),
             deleted: false,
             synced_hash: None,
+            ancestry: Ancestry::new(),
         }
     }
 
@@ -1377,6 +1528,94 @@ mod tests {
 
         db.remove_folder("f1").unwrap();
         assert!(db.list_folders().unwrap().is_empty());
+    }
+
+    #[test]
+    fn index_receipts_survive_restart_but_not_lost_rows_or_unsharing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("index.db");
+        let db = Db::open(&path).unwrap();
+        db.add_folder(&folder("f")).unwrap();
+        db.upsert_folder_peer("f", "p", "peer", false).unwrap();
+        db.upsert_entry("f", &entry("a", "h")).unwrap();
+        let end = db.index_page("f", 0, 1).unwrap().0;
+        db.save_index_receipt("f", "p", end, &[4; 32]).unwrap();
+        db.save_index_receipt("f", "p", 0, &[7; 32]).unwrap();
+        drop(db);
+        let db = Db::open(&path).unwrap();
+        assert_eq!(
+            db.index_receipt("f", "p", true).unwrap(),
+            Some((end, [4; 32]))
+        );
+        assert_eq!(
+            db.index_receipt("f", "p", false).unwrap(),
+            Some((0, [7; 32]))
+        );
+        assert_eq!(db.index_receipt("f", "other", false).unwrap(), None);
+        db.delete_entry_row("f", "a").unwrap();
+        assert_eq!(db.index_receipt("f", "p", false).unwrap(), None);
+        db.remove_folder("f").unwrap();
+        assert_eq!(db.index_receipt("f", "p", true).unwrap(), None);
+    }
+
+    #[test]
+    fn index_pages_repair_children_before_tombstone_across_saved_cursor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("index.db");
+        let db = Db::open(&path).unwrap();
+        db.conn()
+            .execute_batch("DROP TRIGGER order_descendants")
+            .unwrap();
+        let child = entry("x/sub/file", "child");
+        db.upsert_entry("f", &child).unwrap();
+        db.set_file_stamp("f", &child.path, "stamp").unwrap();
+        db.upsert_entry("f", &entry("xx/file", "other")).unwrap();
+        let cursor = db.index_page("f", 0, 2).unwrap().0;
+        db.save_index_receipt("f", "p", cursor, &[1; 32]).unwrap();
+        let mut gone = entry("x", "");
+        gone.deleted = true;
+        db.upsert_entry("f", &gone).unwrap();
+        drop(db);
+
+        let db = Db::open(&path).unwrap();
+        let (after, _) = db.index_receipt("f", "p", true).unwrap().unwrap();
+        assert_eq!(after, cursor);
+        let (next, page) = db.index_page("f", after, 1).unwrap();
+        assert_eq!(page, [gone]);
+        let (end, page) = db.index_page("f", next, 1).unwrap();
+        assert_eq!(page, [child]);
+        assert_eq!(
+            db.file_stamp("f", "x/sub/file").unwrap().as_deref(),
+            Some("stamp")
+        );
+        drop(db);
+        let db = Db::open(&path).unwrap();
+        assert!(db.index_page("f", end, 1).unwrap().1.is_empty());
+    }
+
+    #[test]
+    fn ancestry_advances_index_once_without_invalidating_stamp() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("clock.db");
+        let db = Db::open(&path).unwrap();
+        let mut head = entry("shared", "common");
+        db.upsert_entry("f", &head).unwrap();
+        db.set_file_stamp("f", &head.path, "verified").unwrap();
+        let (before, _) = db.index_page("f", 0, 1).unwrap();
+        head.ancestry.insert("peer".into(), head.version);
+        db.upsert_entry("f", &head).unwrap();
+        drop(db);
+        let db = Db::open(&path).unwrap();
+        let (after, page) = db.index_page("f", before, 1).unwrap();
+        assert_eq!(page, [head.clone()]);
+        assert_eq!(
+            db.scan_entries("f").unwrap(),
+            [(head.clone(), Some("verified".into()))]
+        );
+        head.synced_hash = Some(head.file_hash.clone());
+        db.upsert_entry("f", &head).unwrap();
+        assert!(db.index_page("f", after, 1).unwrap().1.is_empty());
+        assert_eq!(db.get_entry("f", "shared").unwrap(), Some(head));
     }
 
     #[test]

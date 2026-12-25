@@ -28,7 +28,7 @@ use tokio::task::JoinSet;
 /// Result of one chunk fetch from a peer: `Ok(Some(blob))`, `Ok(None)` when
 /// that peer does not have the chunk, or an error (timeout/disconnect/...).
 type ChunkFetchResult = Result<Option<Vec<u8>>>;
-type InflightChunk = (usize, String, ChunkFetchResult);
+type InflightChunk = (usize, usize, ChunkFetchResult);
 
 #[derive(Clone, Debug)]
 pub struct SwarmPeer {
@@ -45,6 +45,14 @@ pub struct SwarmLimits {
 }
 
 impl SwarmLimits {
+    /// Bound the outstanding payload even for extreme local settings.
+    fn window(&self, peers: usize, chunk_size: usize) -> usize {
+        self.max_inflight
+            .min(peers.saturating_mul(self.chunks_per_peer))
+            .min((64 * 1024 * 1024) / chunk_size.max(1))
+            .clamp(1, 64)
+    }
+
     /// Parallel reception is used only when all three degrees are greater than
     /// one; any of them set to 0/1 selects the legacy sequential path.
     pub fn parallel_enabled(&self) -> bool {
@@ -107,26 +115,30 @@ where
     P: FnMut(SwarmEvent) + Send,
 {
     let total_chunks = manifest.chunks.len();
-    let mut freq: HashMap<String, usize> = HashMap::new();
-    for h in &manifest.chunks {
-        *freq.entry(h.clone()).or_default() += 1;
-    }
-
-    // Unique chunk hashes still missing from the store (chunk-level resume).
-    let mut queue: VecDeque<String> = VecDeque::new();
-    let mut queued: HashSet<String> = HashSet::new();
+    // Borrow manifest keys instead of cloning every hash into a second set.
+    let mut freq = HashMap::<&str, usize>::new();
+    let mut queue = VecDeque::new();
     let mut remaining_positions = 0usize;
-    for h in &manifest.chunks {
-        if queued.insert(h.clone()) && !store.has_verified(h, folder_key)? {
-            queue.push_back(h.clone());
-            remaining_positions += freq[h];
+    for (index, h) in manifest.chunks.iter().enumerate() {
+        let count = freq.entry(h.as_str()).or_default();
+        if *count == 0 {
+            queue.push_back(index);
+        }
+        *count += 1;
+    }
+    for _ in 0..queue.len() {
+        let index = queue.pop_front().expect("one pass over unique hashes");
+        let hash = manifest.chunks[index].as_str();
+        if !store.has_verified(hash, folder_key)? {
+            remaining_positions += freq[hash];
+            queue.push_back(index);
         }
     }
 
     let per_peer = limits.chunks_per_peer.max(1);
-    let max_inflight = limits.max_inflight.max(1);
     let max_peers = peers.len().min(limits.max_peers.max(1));
     let peers = &peers[..max_peers];
+    let max_inflight = limits.window(max_peers, manifest.chunk_size as usize);
 
     let mut outcome = SwarmOutcome {
         total_chunks,
@@ -138,8 +150,11 @@ where
 
     let mut alive: Vec<bool> = vec![true; peers.len()];
     let mut delivered: Vec<bool> = vec![false; peers.len()];
-    let mut peer_inflight: Vec<usize> = vec![0; peers.len()];
-    let mut missing_on: HashMap<String, HashSet<usize>> = HashMap::new();
+    // Each outstanding manifest index belongs to exactly one peer. Keep
+    // its abort handle through both bandwidth pacing and the wire request.
+    let mut peer_inflight: Vec<HashMap<usize, tokio::task::AbortHandle>> =
+        (0..peers.len()).map(|_| HashMap::new()).collect();
+    let mut missing_on: HashMap<usize, HashSet<usize>> = HashMap::new();
     let mut inflight: JoinSet<InflightChunk> = JoinSet::new();
     let mut active_peers = peers.len();
     on_event(SwarmEvent::ActivePeers(active_peers));
@@ -150,23 +165,23 @@ where
         // Fill the pipeline: give the next queued chunk to the least-busy
         // eligible peer that still has capacity.
         while inflight.len() < max_inflight {
-            let Some(hash) = queue.front().cloned() else {
+            let Some(&index) = queue.front() else {
                 break;
             };
             let mut pick: Option<usize> = None;
             for i in 0..peers.len() {
-                if !alive[i] || peer_inflight[i] >= per_peer {
+                if !alive[i] || peer_inflight[i].len() >= per_peer {
                     continue;
                 }
                 if missing_on
-                    .get(&hash)
+                    .get(&index)
                     .map(|s| s.contains(&i))
                     .unwrap_or(false)
                 {
                     continue;
                 }
                 match pick {
-                    Some(p) if peer_inflight[p] <= peer_inflight[i] => {}
+                    Some(p) if peer_inflight[p].len() <= peer_inflight[i].len() => {}
                     _ => pick = Some(i),
                 }
             }
@@ -174,11 +189,12 @@ where
                 let any_alive_eligible = (0..peers.len()).any(|i| {
                     alive[i]
                         && !missing_on
-                            .get(&hash)
+                            .get(&index)
                             .map(|s| s.contains(&i))
                             .unwrap_or(false)
                 });
                 if !any_alive_eligible {
+                    let hash = &manifest.chunks[index];
                     return Err(TideError::protocol(format!(
                         "no peer has chunk {hash} ({} peer(s) tried)",
                         peers.len()
@@ -188,16 +204,17 @@ where
                 break;
             };
             queue.pop_front();
-            peer_inflight[pi] += 1;
             let fetch2 = fetch.clone();
-            let hash2 = hash.clone();
-            inflight.spawn(async move {
-                let res = fetch2(pi, hash2.clone()).await;
-                (pi, hash2, res)
+            let hash = manifest.chunks[index].clone();
+            let handle = inflight.spawn(async move {
+                let res = fetch2(pi, hash).await;
+                (pi, index, res)
             });
+            peer_inflight[pi].insert(index, handle);
         }
 
         let joined = match inflight.join_next().await {
+            Some(Err(e)) if e.is_cancelled() => continue,
             Some(j) => j,
             None => {
                 if queue.is_empty() {
@@ -206,19 +223,24 @@ where
                 return Err(TideError::protocol("no peer available to fetch chunks"));
             }
         };
-        let (pi, hash, res) =
+        let (pi, index, res) =
             joined.map_err(|e| TideError::protocol(format!("chunk fetch task failed: {e}")))?;
-        peer_inflight[pi] = peer_inflight[pi].saturating_sub(1);
+        // An already-completed sibling can win the race with abort. Its
+        // index was requeued at drop time, so discard even a valid reply.
+        if peer_inflight[pi].remove(&index).is_none() {
+            continue;
+        }
 
+        let hash = &manifest.chunks[index];
         let mut requeue = false;
         let mut drop_reason: Option<String> = None;
         match res {
-            Ok(Some(blob)) => match store.put_encrypted_verified(&hash, &blob, folder_key) {
+            Ok(Some(blob)) => match store.put_encrypted_verified(hash, &blob, folder_key) {
                 Ok(()) => {
                     outcome.fetched_chunks += 1;
                     outcome.bytes_received += blob.len() as u64;
                     delivered[pi] = true;
-                    let n = freq.get(&hash).copied().unwrap_or(1);
+                    let n = freq[hash.as_str()];
                     remaining_positions = remaining_positions.saturating_sub(n);
                     let done_chunks = total_chunks - remaining_positions;
                     on_event(SwarmEvent::ChunkStored {
@@ -227,15 +249,16 @@ where
                         active_peers,
                     });
                 }
-                Err(e) => {
-                    // Corrupt or unverifiable chunk: drop this peer, retry elsewhere.
+                Err(e @ (TideError::Crypto(_) | TideError::Corrupt(_))) => {
                     drop_reason = Some(format!("chunk verification failed: {e}"));
                     requeue = true;
                 }
+                // Another peer cannot fix a local write or sync failure.
+                Err(e) => return Err(e),
             },
             Ok(None) => {
                 // Peer does not have this chunk; try another peer for it.
-                missing_on.entry(hash.clone()).or_default().insert(pi);
+                missing_on.entry(index).or_default().insert(pi);
                 outcome.retries += 1;
                 requeue = true;
             }
@@ -248,21 +271,22 @@ where
         }
 
         if let Some(reason) = drop_reason {
-            outcome.retries += 1;
-            if alive[pi] {
-                alive[pi] = false;
-                active_peers = alive.iter().filter(|b| **b).count();
-                let peer_name = peers[pi].peer_name.clone();
-                outcome.peers_dropped.push((pi, reason.clone()));
-                on_event(SwarmEvent::PeerDropped {
-                    peer_name,
-                    reason,
-                    active_peers,
-                });
+            alive[pi] = false;
+            active_peers -= 1;
+            outcome.retries += 1 + peer_inflight[pi].len();
+            for (pending, handle) in peer_inflight[pi].drain() {
+                handle.abort();
+                queue.push_back(pending);
             }
+            outcome.peers_dropped.push((pi, reason.clone()));
+            on_event(SwarmEvent::PeerDropped {
+                peer_name: peers[pi].peer_name.clone(),
+                reason,
+                active_peers,
+            });
         }
         if requeue {
-            queue.push_back(hash);
+            queue.push_back(index);
         }
     }
 
@@ -341,6 +365,101 @@ mod tests {
         })
         .unwrap();
         std::fs::read(&out).unwrap()
+    }
+
+    #[tokio::test]
+    async fn local_store_failure_preserves_io_error_without_dropping_or_retrying_peers() {
+        let f = fixture(1, 0);
+        let root = f.store.root().to_owned();
+        let blobs = Arc::new(f.blobs);
+        let replies = blobs.clone();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let calls = attempts.clone();
+        let mut events = Vec::new();
+        let err = fetch_chunks_swarm(
+            &f.manifest,
+            &f.store,
+            &f.key,
+            &peers(2),
+            &limits(),
+            move |pi, hash| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                // Block persistence only after the initial presence check, even as root.
+                std::fs::write(&root, b"not a directory").unwrap();
+                let blob = replies[pi][&hash].clone();
+                async move { Ok(Some(blob)) }
+            },
+            |event| events.push(event),
+        )
+        .await
+        .unwrap_err();
+
+        let TideError::Io(io) = err else {
+            panic!("expected local I/O error, got {err:?}");
+        };
+        let hash = &f.manifest.chunks[0];
+        let Err(TideError::Io(expected)) =
+            f.store
+                .put_encrypted_verified(hash, &blobs[0][hash], &f.key)
+        else {
+            panic!("blocked store must produce an I/O error");
+        };
+        assert_eq!(io.kind(), expected.kind());
+        assert_eq!(io.raw_os_error(), expected.raw_os_error());
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert!(matches!(events.as_slice(), [SwarmEvent::ActivePeers(2)]));
+    }
+
+    #[tokio::test]
+    async fn per_peer_and_total_limits_hold_during_refills() {
+        let f = fixture(12, 0);
+        let counts = Arc::new(Mutex::new(([0usize; 2], 0usize)));
+        let observed = counts.clone();
+        let blobs = Arc::new(f.blobs);
+        let fetch = move |pi: usize, hash: String| {
+            let counts = counts.clone();
+            let blobs = blobs.clone();
+            async move {
+                {
+                    let mut state = counts.lock().unwrap();
+                    state.0[pi] += 1;
+                    assert!(state.0[pi] <= 2);
+                    state.1 = state.1.max(state.0.iter().sum());
+                }
+                tokio::task::yield_now().await;
+                counts.lock().unwrap().0[pi] -= 1;
+                Ok(blobs[pi].get(&hash).cloned())
+            }
+        };
+        let limits = SwarmLimits {
+            chunks_per_peer: 2,
+            max_inflight: 3,
+            ..limits()
+        };
+        fetch_chunks_swarm(
+            &f.manifest,
+            &f.store,
+            &f.key,
+            &peers(2),
+            &limits,
+            fetch,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(observed.lock().unwrap().1, 3);
+    }
+
+    #[test]
+    fn extreme_configuration_still_bounds_buffered_blobs() {
+        let limits = SwarmLimits {
+            max_inflight: usize::MAX,
+            chunks_per_peer: usize::MAX,
+            ..limits()
+        };
+        assert_eq!(limits.window(2, 4 * 1024 * 1024), 16);
+        assert_eq!(limits.window(2, 1024), 64);
+        assert_eq!(self::limits().window(2, 1024), 8);
     }
 
     #[test]
@@ -530,6 +649,70 @@ mod tests {
         assert_eq!(outcome.peers_dropped[0].0, 0);
         assert!(outcome.peers_dropped[0].1.contains("timed out"));
         assert!(peer0_calls.load(Ordering::SeqCst) >= 1);
+        assert_eq!(assemble(&f), f.data);
+    }
+
+    #[tokio::test]
+    async fn dropping_peer_cancels_pacing_and_queued_downloads_and_retries_once() {
+        let f = fixture(6, 0);
+        let failed = f.manifest.chunks[0].clone();
+        let blobs = Arc::new(f.blobs[1].clone());
+        let served = Arc::new(Mutex::new(HashSet::new()));
+        let requests = served.clone();
+        let bandwidth = Arc::new(crate::bandwidth::Bandwidth::default());
+        let ready = Arc::new(tokio::sync::Barrier::new(3));
+        let fetch = move |pi: usize, hash: String| {
+            let bandwidth = bandwidth.clone();
+            let ready = ready.clone();
+            let requests = requests.clone();
+            let blobs = blobs.clone();
+            let fail = hash == failed;
+            async move {
+                let config = tide_core::config::NodeConfig {
+                    download_limit_bps: 1,
+                    ..Default::default()
+                };
+                if pi == 0 {
+                    if fail {
+                        ready.wait().await;
+                        return Err(TideError::protocol("disconnect"));
+                    }
+                    // Poll both siblings into the limiter before allowing the
+                    // failure: one owns the turn, the other waits in the FIFO.
+                    let wait = bandwidth.download(&config, 1024);
+                    tokio::pin!(wait);
+                    tokio::select! {
+                        biased;
+                        _ = &mut wait => panic!("download escaped pacing"),
+                        _ = ready.wait() => {}
+                    }
+                    wait.await;
+                    panic!("dropped peer issued another request");
+                }
+                bandwidth.download(&config, 0).await;
+                assert!(requests.lock().unwrap().insert(hash.clone()));
+                Ok(blobs.get(&hash).cloned())
+            }
+        };
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(2),
+            fetch_chunks_swarm(
+                &f.manifest,
+                &f.store,
+                &f.key,
+                &peers(2),
+                &limits(),
+                fetch,
+                |_| {},
+            ),
+        )
+        .await
+        .expect("cancelled downloads held the limiter")
+        .unwrap();
+        assert_eq!(outcome.retries, 3);
+        assert_eq!(outcome.peers_dropped.len(), 1);
+        assert_eq!(outcome.fetched_chunks, 6);
+        assert_eq!(served.lock().unwrap().len(), 6);
         assert_eq!(assemble(&f), f.data);
     }
 

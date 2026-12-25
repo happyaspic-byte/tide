@@ -31,6 +31,26 @@ fn parse_api(api: &str) -> Result<Endpoint> {
     })
 }
 
+#[test]
+fn registration_waits_for_initial_scan_but_listing_is_bounded() {
+    assert_eq!(read_timeout("POST", "/folders"), None);
+    assert_eq!(read_timeout("POST", "/folders/id/integrity"), None);
+    assert_eq!(
+        read_timeout("GET", "/folders"),
+        Some(Duration::from_secs(120))
+    );
+    assert!(read_timeout("POST", "/folders/id/invite").is_some());
+}
+
+fn read_timeout(method: &str, path: &str) -> Option<Duration> {
+    // Registration and integrity checks can scan an entire volume before headers.
+    if method == "POST" && (path == "/folders" || path.ends_with("/integrity")) {
+        None
+    } else {
+        Some(Duration::from_secs(120))
+    }
+}
+
 pub fn request(
     api: &str,
     token: Option<&str>,
@@ -45,7 +65,7 @@ pub fn request(
             ep.host_port
         )
     })?;
-    stream.set_read_timeout(Some(Duration::from_secs(120)))?;
+    stream.set_read_timeout(read_timeout(method, path))?;
     stream.set_write_timeout(Some(Duration::from_secs(30)))?;
 
     let body_bytes = match body {

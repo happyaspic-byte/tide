@@ -1,0 +1,115 @@
+name: Release packages
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+          - runner: windows-2025
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.runner }}
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install native musl compiler
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          echo "CC_${TARGET//-/_}=musl-gcc" >> "$GITHUB_ENV"
+      - name: Build and package
+        shell: bash
+        run: |
+          cargo build --locked --release --target "$TARGET" -p tide-cli
+          python scripts/package.py "$TARGET"
+      - name: Smoke extracted Linux binaries
+        if: runner.os == 'Linux'
+        timeout-minutes: 10
+        run: |
+          mkdir smoke
+          tar -xzf target/dist/*.tar.gz -C smoke
+          smoke/tide --version
+          smoke/tidectl --help
+          python scripts/soak.py --binary smoke/tide --short
+      - name: Smoke extracted Windows binaries
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          python -m zipfile -e target/dist/*.zip smoke
+          smoke/tide.exe --version
+          smoke/tidectl.exe --help
+      - uses: actions/upload-artifact@v7
+        with:
+          name: package-${{ matrix.target }}
+          path: target/dist/*
+          if-no-files-found: error
+
+  assemble:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: Require passing Linux installer and update tests
+        run: python3 scripts/test_update.py
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: package-*
+          path: target/dist
+          merge-multiple: true
+      - name: Require complete channel and matching version
+        run: |
+          args=()
+          if [[ $GITHUB_EVENT_NAME == push ]]; then args=(--tag "$GITHUB_REF_NAME"); fi
+          python3 scripts/package.py checksums "${args[@]}"
+          cd target/dist
+          sha256sum --strict -c SHA256SUMS
+      - name: Smoke install from assembled release channel
+        timeout-minutes: 5
+        run: |
+          prefix=$(mktemp -d)
+          python3 scripts/install.py --prefix "$prefix" target/dist
+          "$prefix/bin/tide" --version
+          "$prefix/bin/tidectl" --help
+      - uses: actions/upload-artifact@v7
+        with:
+          name: channel
+          path: target/dist/*
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
+    needs: assemble
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: channel
+          path: dist
+      - name: Release existing tag only
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          sha256sum --strict -c SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes SHA256SUMS tide-*.tar.gz tide-*.zip

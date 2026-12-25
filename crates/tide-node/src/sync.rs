@@ -29,6 +29,20 @@ enum Action {
     },
 }
 
+// A peer can acknowledge either branch before we see it. Only a revision
+// observed by the winning writer is safe to overwrite without preservation.
+fn forked(winner: &Entry, loser: &Entry) -> bool {
+    if winner.version == loser.version {
+        return true;
+    }
+    if winner.ancestry.is_empty() {
+        // Legacy peers and migrated rows have no causal clock. Keep their
+        // direct base hint, but never infer parentage from an ACK alone.
+        return winner.synced_hash.as_deref() != Some(loser.file_hash.as_str());
+    }
+    winner.ancestry.get(&loser.device_id).copied().unwrap_or(0) < loser.version
+}
+
 fn decide(local: Option<&Entry>, r: &Entry) -> Action {
     match local {
         None => {
@@ -51,17 +65,35 @@ fn decide(local: Option<&Entry>, r: &Entry) -> Action {
         }
         Some(l) => {
             if l.file_hash == r.file_hash && l.deleted == r.deleted {
-                // Same content/state: converge metadata (version, synced marker).
-                let already_synced = l.locally_unchanged()
-                    && l.synced_hash.as_deref() == Some(l.file_hash.as_str())
-                    && (l.version, l.device_id.as_str()) >= (r.version, r.device_id.as_str());
-                if already_synced {
+                // Equivalent revisions can have different writers. A later
+                // edit based on these bytes descends from either revision.
+                let (head, other) = if (r.version, &r.device_id) > (l.version, &l.device_id) {
+                    (r, l)
+                } else {
+                    (l, r)
+                };
+                if l.locally_unchanged()
+                    && l.version == r.version
+                    && l.device_id == r.device_id
+                    && l.ancestry == r.ancestry
+                {
                     return Action::None;
                 }
                 let mut n = l.clone();
-                if (r.version, r.device_id.as_str()) > (l.version, l.device_id.as_str()) {
-                    n.version = r.version;
-                    n.device_id = r.device_id.clone();
+                n.version = head.version;
+                n.device_id.clone_from(&head.device_id);
+                n.ancestry.clone_from(&head.ancestry);
+                for (id, &v) in &other.ancestry {
+                    if n.ancestry.get(id).is_none_or(|&seen| seen < v) {
+                        n.ancestry.insert(id.clone(), v);
+                    }
+                }
+                if (other.device_id != head.device_id || other.version != head.version)
+                    && n.ancestry
+                        .get(&other.device_id)
+                        .is_none_or(|&v| v < other.version)
+                {
+                    n.ancestry.insert(other.device_id.clone(), other.version);
                 }
                 n.synced_hash = Some(l.file_hash.clone());
                 if n == *l {
@@ -76,21 +108,13 @@ fn decide(local: Option<&Entry>, r: &Entry) -> Action {
                 let r_wins = (r.version, &r.device_id, &r.file_hash)
                     > (l.version, &l.device_id, &l.file_hash);
                 if r_wins {
-                    // The same version with different content is a fork. A
-                    // newer change based on our exact bytes is a direct edit
-                    // even if its acknowledgement never got back to us.
-                    let fork = l.version == r.version
-                        || (!l.locally_unchanged()
-                            && r.synced_hash.as_deref() != Some(l.file_hash.as_str()));
+                    let fork = forked(r, l);
                     Action::Apply {
                         remote: r.clone(),
                         local_old: Some(l.clone()),
                         conflict_local: (fork && !l.deleted).then(|| l.clone()),
                     }
-                } else if l.locally_unchanged()
-                    || r.locally_unchanged()
-                    || l.synced_hash.as_deref() == Some(r.file_hash.as_str())
-                {
+                } else if r.deleted || !forked(l, r) {
                     Action::None
                 } else {
                     // Local wins; the losing peer creates the conflict copy.
@@ -119,8 +143,26 @@ pub(crate) async fn apply_remote_entries(
     peer_id: &str,
     peer_name: &str,
     folder_id: &str,
-    entries: Vec<EntryWire>,
+    mut entries: Vec<EntryWire>,
 ) -> Result<Vec<EntryWire>> {
+    // A policy update is a page-wide barrier, even beyond the first group.
+    // Preserve the relative order of all data entries.
+    let mut policies = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, w)| w.path == ".tideignore");
+    let policy_len = if let Some((index, policy)) = policies.next() {
+        if !valid_wire_entry(policy) || policies.next().is_some() {
+            return Err(TideError::protocol(
+                "invalid or duplicate .tideignore entry",
+            ));
+        }
+        entries[..=index].rotate_right(1);
+        1
+    } else {
+        0
+    };
+    let (policy, data) = entries.split_at(policy_len);
     let cfg = node.config();
     let limits = crate::swarm::SwarmLimits {
         max_peers: cfg.swarm_max_peers,
@@ -136,7 +178,7 @@ pub(crate) async fn apply_remote_entries(
     let mut failed = Vec::new();
     // Release the lock between groups so scans and user actions do not
     // wait for a whole index page. Re-read access and selection on retries.
-    for group in entries.chunks(32) {
+    for group in policy.chunks(1).chain(data.chunks(32)) {
         let _guard = node.lock_scan(folder_id).await;
         let Some(folder) = node.get_folder(folder_id)? else {
             return Ok(Vec::new());
@@ -152,7 +194,8 @@ pub(crate) async fn apply_remote_entries(
             return Ok(Vec::new());
         }
         let matcher =
-            tide_core::ignore::IgnoreMatcher::load(Path::new(&folder.path), &folder.excludes);
+            tide_core::ignore::IgnoreMatcher::load(Path::new(&folder.path), &folder.excludes)?;
+        node.observe_ignore_rules(folder_id, &matcher);
         let batch = ReceiveBatch {
             node,
             io,
@@ -163,18 +206,36 @@ pub(crate) async fn apply_remote_entries(
             width: width as u32,
             slots: tokio::sync::Semaphore::new(width),
         };
+        if group[0].path == ".tideignore" {
+            // A failed policy download must not let later entries use stale rules.
+            if batch.apply(&group[0], &matcher).await? {
+                node.bump_epoch();
+                node.request_index(folder_id);
+            }
+            continue;
+        }
         let mut changed = false;
         let mut remaining = group;
         while !remaining.is_empty() && !node.is_shutting_down() {
-            let count = independent_files(remaining, width);
+            let count = independent_files(remaining, remaining.len());
             let (window, rest) = remaining.split_at(count);
             remaining = rest;
             // These futures are owned by the session. Dropping the session
             // cancels the entire window before releasing the folder lock.
-            let results =
-                futures_util::future::join_all(window.iter().map(|w| batch.apply(w, &matcher)))
-                    .await;
-            for (w, result) in window.iter().zip(results) {
+            // Refill a slot immediately instead of waiting for the slowest file.
+            use futures_util::StreamExt;
+            let mut results = futures_util::stream::FuturesUnordered::new();
+            let mut pending = window.iter();
+            let batch = &batch;
+            let matcher = &matcher;
+            loop {
+                while results.len() < width && !node.is_shutting_down() {
+                    let Some(w) = pending.next() else { break };
+                    results.push(async move { (w, batch.apply(w, matcher).await) });
+                }
+                let Some((w, result)) = results.next().await else {
+                    break;
+                };
                 match result {
                     Ok(applied) => changed |= applied,
                     Err(e) => {
@@ -204,9 +265,11 @@ fn independent_files(entries: &[EntryWire], width: usize) -> usize {
     for w in entries.iter().take(width) {
         if w.deleted
             || w.size > chunker::DEFAULT_CHUNK_SIZE as u64
-            || entries[..count]
-                .iter()
-                .any(|prev| prev.path == w.path || prev.file_hash == w.file_hash)
+            || entries[..count].iter().any(|prev| {
+                prev.file_hash == w.file_hash
+                    || Path::new(&prev.path).starts_with(&w.path)
+                    || Path::new(&w.path).starts_with(&prev.path)
+            })
         {
             break;
         }
@@ -260,9 +323,9 @@ impl ReceiveBatch<'_> {
                 } else {
                     db.upsert_entry(folder_id, &n)?;
                 }
-                return Ok(
-                    local.is_none_or(|l| (l.version, l.device_id) != (n.version, n.device_id))
-                );
+                return Ok(local.is_none_or(|l| {
+                    l.version != n.version || l.device_id != n.device_id || l.ancestry != n.ancestry
+                }));
             }
             Action::ConflictLocalWin(l) => {
                 let db = node.inner.db.lock().unwrap();
@@ -290,7 +353,14 @@ impl ReceiveBatch<'_> {
                 let staged = if remote.deleted {
                     None
                 } else {
-                    Some(stage_download(self, &remote).await?)
+                    let (staged, manifest) = stage_download(self, &remote).await?;
+                    if remote.path == ".tideignore" {
+                        tide_core::ignore::IgnoreMatcher::validate_staged(
+                            Path::new(&folder.path),
+                            &staged.0,
+                        )?;
+                    }
+                    Some((staged, manifest))
                 };
                 let preserved = preserve_if_needed(
                     node,
@@ -311,6 +381,136 @@ impl ReceiveBatch<'_> {
     }
 }
 
+pub(crate) struct CheckedFile {
+    stamp: Option<String>,
+    revision: Option<(String, u32)>,
+    conflict: bool,
+}
+
+impl CheckedFile {
+    pub(crate) fn replacement<'a>(
+        &'a self,
+        node: &'a Node,
+        folder: &'a str,
+        path: &'a str,
+        target: &Path,
+    ) -> Result<Option<crate::util::Replacement<'a>>> {
+        let Some(before) = self.checked_metadata(target)? else {
+            return Ok(None);
+        };
+        let (hash, chunk_size) = self
+            .revision
+            .as_ref()
+            .ok_or_else(|| TideError::input("missing checked revision"))?;
+        Ok(Some(crate::util::Replacement {
+            node,
+            folder,
+            path,
+            before,
+            hash,
+            chunk_size: *chunk_size,
+        }))
+    }
+
+    pub(crate) fn check(&self, path: &Path) -> Result<bool> {
+        Ok(self.checked_metadata(path)?.is_some())
+    }
+
+    fn checked_metadata(&self, path: &Path) -> Result<Option<std::fs::Metadata>> {
+        match path.symlink_metadata() {
+            Ok(meta) if meta.is_file() && self.stamp.as_ref() == Some(&file_stamp(&meta)) => {
+                Ok(Some(meta))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && self.stamp.is_none() => Ok(None),
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Err(TideError::input("file changed during preservation")),
+        }
+    }
+}
+
+fn independent_copy(src: &Path, dst: &Path, conflict_time: Option<i64>) -> Result<()> {
+    let mut input = std::fs::File::open(src)?;
+    let mut output = std::fs::File::create_new(dst)?;
+    std::io::copy(&mut input, &mut output)?;
+    if let Some(ms) = conflict_time {
+        let time = std::time::UNIX_EPOCH + std::time::Duration::from_millis(ms.max(0) as u64);
+        output.set_times(std::fs::FileTimes::new().set_modified(time))?;
+        output.set_permissions(input.metadata()?.permissions())?;
+    }
+    output.sync_all()?;
+    Ok(())
+}
+
+// Directories are not indexed. Only clear them for a verified incoming file,
+// not on ordinary deletes. Require evidence of a deleted child under every
+// directory, so an unrelated empty subdirectory also blocks replacement.
+fn clear_scaffolding(node: &Node, folder: &Folder, target: &Path) -> Result<()> {
+    let root = Path::new(&folder.path);
+    let mut dirs = vec![target.to_path_buf()];
+    let mut next = 0;
+    while next < dirs.len() {
+        let dir = &dirs[next];
+        let rel = dir
+            .strip_prefix(root)
+            .ok()
+            .and_then(Path::to_str)
+            .ok_or_else(|| TideError::input("unrecognized directory path"))?;
+        // '/' and '0' are adjacent in the index's binary sort order.
+        // MIN is NULL for an untracked subtree and zero for any live file.
+        let rel = rel.replace(std::path::MAIN_SEPARATOR, "/");
+        let deleted: Option<bool> = node.inner.db.lock().unwrap().conn().query_row(
+            "SELECT MIN(deleted) FROM files WHERE folder_id=?1 AND path > ?2 || '/' AND path < ?2 || '0'",
+            [&folder.id, &rel],
+            |row| row.get(0),
+        )?;
+        if deleted != Some(true) {
+            return Err(TideError::input(
+                "destination contains an untracked or active directory",
+            ));
+        }
+        check_scaffold_path(root, dir)?;
+        let children = std::fs::read_dir(dir)?;
+        for child in children {
+            let child = child?;
+            if !child.file_type()?.is_dir() {
+                return Err(TideError::input("destination directory is not empty"));
+            }
+            dirs.push(child.path());
+        }
+        next += 1;
+    }
+    // Never recursively unlink contents. A concurrent creation makes rmdir
+    // fail, leaving the incoming entry pending for the normal retry path.
+    for dir in dirs.iter().rev() {
+        check_scaffold_path(root, dir)?;
+        std::fs::remove_dir(dir)?;
+    }
+    Ok(())
+}
+
+fn check_scaffold_path(root: &Path, dir: &Path) -> Result<()> {
+    let relative = dir
+        .strip_prefix(root)
+        .map_err(|_| TideError::input("invalid scaffold path"))?;
+    let mut path = PathBuf::new();
+    for component in std::iter::once(root.as_os_str()).chain(relative.iter()) {
+        path.push(component);
+        let meta = path.symlink_metadata()?;
+        if !meta.is_dir() {
+            return Err(TideError::input("directory changed during replacement"));
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            // Junctions and other reparse points are not plain directories.
+            if meta.file_attributes() & 0x400 != 0 {
+                return Err(TideError::input("refusing to traverse reparse point"));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The scan lock serializes tide writers, but an editor can save while
 /// downloading or between notifications. Check the actual bytes before
 /// replacing a file, even when size and timestamps still match the index.
@@ -320,11 +520,23 @@ pub(crate) fn preserve_if_needed(
     remote: &Entry,
     indexed: Option<&Entry>,
     conflict: Option<&Entry>,
-) -> Result<bool> {
+) -> Result<CheckedFile> {
     let root = PathBuf::from(&folder.path);
     let src = safe_target_path(&root, &remote.path)?;
     let store = node.chunk_store(&folder.id);
-    let (manifest, mtime) = match std::fs::symlink_metadata(&src) {
+    let mut checked = CheckedFile {
+        stamp: None,
+        revision: None,
+        conflict: false,
+    };
+    let metadata = match src.symlink_metadata() {
+        Ok(meta) if meta.is_dir() && !remote.deleted => {
+            clear_scaffolding(node, folder, &src)?;
+            src.symlink_metadata()
+        }
+        result => result,
+    };
+    let (manifest, mtime) = match metadata {
         Ok(meta) if meta.is_file() => {
             let old = indexed.filter(|e| !e.deleted);
             let old_manifest = old
@@ -338,22 +550,20 @@ pub(crate) fn preserve_if_needed(
                     .map_or(folder.chunk_size, |m| m.chunk_size) as usize,
                 Some((&store, &folder.folder_key)),
             )?;
-            if file_stamp(&src.symlink_metadata()?) != file_stamp(&meta) {
-                return Err(TideError::input(
-                    "file changed while checking for a conflict",
-                ));
-            }
+            checked.stamp = Some(file_stamp(&meta));
+            checked.revision = Some((m.file_hash.clone(), m.chunk_size));
+            checked.check(&src)?;
             if m.file_hash == remote.file_hash
-                || (conflict.is_none() && indexed.is_some_and(|old| old.file_hash == m.file_hash))
+                || (conflict.is_none() && old.is_some_and(|old| old.file_hash == m.file_hash))
             {
-                return Ok(false);
+                return Ok(checked);
             }
             (m, crate::util::mtime_ms(&meta))
         }
         Ok(_) => return Err(TideError::input("destination is not a regular file")),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let Some(old) = conflict else {
-                return Ok(false);
+                return Ok(checked);
             };
             let m = node
                 .get_manifest(&old.file_hash)?
@@ -365,25 +575,52 @@ pub(crate) fn preserve_if_needed(
 
     let cpath = {
         let db = node.inner.db.lock().unwrap();
-        conflict_path_unique(&remote.path, &node.device_name(), |cand| {
+        // Replicas of the same losing revision should publish one copy,
+        // named for its writer rather than whichever replica saw it first.
+        let writer = match conflict {
+            Some(old)
+                if old.file_hash == manifest.file_hash && old.device_id != node.device_id() =>
+            {
+                db.get_peer(&old.device_id)?.map(|p| p.device_name)
+            }
+            _ => None,
+        };
+        let name = writer.unwrap_or_else(|| node.device_name());
+        let first = tide_core::conflict::conflict_path(&remote.path, &name);
+        let have_copy = conflict.is_some()
+            && db
+                .get_entry(&folder.id, &first)?
+                .is_some_and(|copy| !copy.deleted && copy.file_hash == manifest.file_hash);
+        drop(db);
+        if have_copy {
+            // The conflict copy can arrive before the winner. Do not use the
+            // index alone as evidence that the bytes are still on disk.
+            if safe_target_path(&root, &first).is_ok_and(|path| {
+                path.is_file()
+                    && chunker::scan_file(&path, manifest.chunk_size as usize, None)
+                        .is_ok_and(|copy| copy.file_hash == manifest.file_hash)
+            }) {
+                checked.conflict = true;
+                return Ok(checked);
+            }
+        }
+        let db = node.inner.db.lock().unwrap();
+        conflict_path_unique(&remote.path, &name, |cand| {
             root.join(cand).exists() || db.get_entry(&folder.id, cand).ok().flatten().is_some()
         })
     };
     let target = safe_target_path(&root, &cpath)?;
-    // Link the original inode before replacing its name. Filesystems without
-    // hard links and already missing originals use a verified reconstruction.
-    if std::fs::hard_link(&src, &target).is_err() {
-        let tmp = StagedFile::beside(&target);
+    // A hard link would let writes through an old editor handle alter the copy.
+    let tmp = StagedFile::beside(&target);
+    if checked.stamp.is_some() {
+        independent_copy(&src, &tmp.0, Some(mtime))?;
+        checked.check(&src)?;
+    } else {
         chunker::write_file_from_chunks(&tmp.0, &manifest, |_, h| {
             store.get_plaintext(h, &folder.folder_key)
         })?;
         set_mtime_ms(&tmp.0, mtime);
-        if target.try_exists()? {
-            return Err(TideError::input("conflict destination already exists"));
-        }
-        std::fs::rename(&tmp.0, &target)?;
     }
-
     let copy = Entry {
         path: cpath.clone(),
         file_hash: manifest.file_hash.clone(),
@@ -393,19 +630,25 @@ pub(crate) fn preserve_if_needed(
         device_id: node.device_id(),
         deleted: false,
         synced_hash: None,
+        ancestry: Default::default(),
     };
-    let db = node.inner.db.lock().unwrap();
-    let tx = db.conn().unchecked_transaction()?;
-    db.put_manifest(&manifest)?;
-    db.upsert_entry(&folder.id, &copy)?;
-    db.add_journal(&folder.id, &cpath, "conflict", Some(&copy.file_hash))?;
-    db.add_event(
-        Some(&folder.id),
-        "conflict",
-        &format!("충돌 사본 저장: {} → {cpath}", remote.path),
-    )?;
-    tx.commit()?;
-    Ok(true)
+    tmp.install(&target, &manifest, None, |meta, _| {
+        let db = node.inner.db.lock().unwrap();
+        let tx = db.conn().unchecked_transaction()?;
+        db.put_manifest(&manifest)?;
+        db.upsert_entry(&folder.id, &copy)?;
+        db.set_file_stamp(&folder.id, &cpath, &file_stamp(meta))?;
+        db.add_journal(&folder.id, &cpath, "conflict", Some(&copy.file_hash))?;
+        db.add_event(
+            Some(&folder.id),
+            "conflict",
+            &format!("충돌 사본 저장: {} → {cpath}", remote.path),
+        )?;
+        tx.commit()?;
+        Ok(())
+    })?;
+    checked.conflict = true;
+    Ok(checked)
 }
 
 async fn fetch_manifest(
@@ -421,31 +664,57 @@ async fn fetch_manifest(
         }
     }
     let resp = io
-        .request(|req_id| Wire::NeedManifest {
+        .request(|req_id| Wire::NeedManifestPage {
             req_id,
+            offset: 0,
             folder_id: folder_id.to_string(),
             file_hash: file_hash.to_string(),
         })
         .await?;
-    match resp {
+    let m = match resp {
         Wire::Manifest {
             manifest: Some(m), ..
-        } => {
-            chunker::validate_manifest(&m)?;
-            if m.file_hash != file_hash || m.size != size {
-                return Err(TideError::corrupt("manifest does not match entry"));
+        } => m,
+        Wire::ManifestPage { mut page, .. } => {
+            let mut m = Manifest {
+                file_hash: file_hash.to_owned(),
+                size,
+                chunk_size: 0,
+                chunks: Vec::new(),
+            };
+            while !page.append_to(&mut m)? {
+                let request = |req_id| Wire::NeedManifestPage {
+                    req_id,
+                    folder_id: folder_id.to_owned(),
+                    file_hash: file_hash.to_owned(),
+                    offset: m.chunks.len() as u32,
+                };
+                // Retry one interrupted request with a fresh ID. Late replies to
+                // the old ID are discarded. Disconnect drops the entire prefix.
+                let reply = match io.request(request).await {
+                    Err(_) if !io.tx.is_closed() => io.request(request).await?,
+                    result => result?,
+                };
+                let Wire::ManifestPage { page: next, .. } = reply else {
+                    return Err(TideError::protocol("missing manifest continuation"));
+                };
+                page = next;
             }
-            let db = node.inner.db.lock().unwrap();
-            db.put_manifest(&m)?;
-            Ok(m)
+            m
         }
         Wire::Manifest { manifest: None, .. } => {
-            Err(TideError::protocol("peer does not have the manifest"))
+            return Err(TideError::protocol(
+                "manifest unavailable: peer lacks the manifest or does not support paged transfer",
+            ));
         }
-        other => Err(TideError::protocol(format!(
-            "unexpected response to NeedManifest: {other:?}"
-        ))),
+        _ => return Err(TideError::protocol("unexpected response to NeedManifest")),
+    };
+    if m.file_hash != file_hash || m.size != size {
+        return Err(TideError::corrupt("manifest does not match entry"));
     }
+    chunker::validate_manifest(&m)?;
+    node.inner.db.lock().unwrap().put_manifest(&m)?;
+    Ok(m)
 }
 
 /// This extends the existing local partial JSON. Old readers still see a
@@ -460,7 +729,17 @@ struct PartialFile {
 
 pub(crate) fn clean_interrupted_files(node: &Node, folder: &Folder) -> Result<()> {
     let root = Path::new(&folder.path);
-    for (path, json) in node.list_partials(&folder.id)? {
+    let mut after = None;
+    loop {
+        // Release the database lock before parsing or touching the filesystem.
+        let next = {
+            let db = node.inner.db.lock().unwrap();
+            db.next_partial(&folder.id, after.as_deref())?
+        };
+        let Some((path, json)) = next else {
+            break;
+        };
+        let path = after.insert(path);
         let pending: PartialFile = serde_json::from_str(&json)?;
         let Some(id) = pending.staging_id else {
             continue;
@@ -469,7 +748,7 @@ pub(crate) fn clean_interrupted_files(node: &Node, folder: &Folder) -> Result<()
             return Err(TideError::corrupt("invalid partial file id"));
         }
         let file =
-            tide_core::paths::join_checked(root, &path)?.with_file_name(format!(".tide.tmp.{id}"));
+            tide_core::paths::join_checked(root, path)?.with_file_name(format!(".tide.tmp.{id}"));
         // A user's own temporary file must never be swept by prefix. Only a
         // recorded regular file, still inside the original root, is eligible.
         match file.symlink_metadata() {
@@ -482,7 +761,17 @@ pub(crate) fn clean_interrupted_files(node: &Node, folder: &Folder) -> Result<()
     Ok(())
 }
 
-async fn stage_download(batch: &ReceiveBatch<'_>, r: &Entry) -> Result<StagedFile> {
+/// Chunk encryption adds a 12-byte nonce and a 16-byte authentication tag.
+fn encrypted_size(chunk_size: u64, size: u64, last: bool) -> u64 {
+    let tail = size % chunk_size;
+    if last && tail != 0 {
+        tail + 28
+    } else {
+        chunk_size + 28
+    }
+}
+
+async fn stage_download(batch: &ReceiveBatch<'_>, r: &Entry) -> Result<(StagedFile, Manifest)> {
     let (node, io, folder) = (batch.node, batch.io, batch.folder);
     let (peer_name, peer_id) = (batch.peer_name, batch.peer_id);
     let folder_id = &folder.id;
@@ -554,11 +843,16 @@ async fn stage_download(batch: &ReceiveBatch<'_>, r: &Entry) -> Result<StagedFil
         let timeout_ms = limits.chunk_timeout_ms;
         let peers_for_fetch = std::sync::Arc::new(swarm_peers.clone());
         let folder_for_fetch = folder_id.clone();
+        let tail = manifest.chunks.last().cloned();
+        let chunk_size = manifest.chunk_size as u64;
         let fetch = move |peer_idx: usize, hash: String| {
             let node = node_fetch.clone();
             let peer_id = peers_for_fetch[peer_idx].peer_id.clone();
             let folder_id = folder_for_fetch.clone();
+            let bytes = encrypted_size(chunk_size, total_bytes, tail.as_ref() == Some(&hash));
             async move {
+                // Pace before starting the network deadline, not after buffering replies.
+                node.inner.bandwidth.download(node.config(), bytes).await;
                 let resp = node
                     .request_from_peer(&peer_id, timeout_ms, |req_id| Wire::NeedChunk {
                         req_id,
@@ -578,7 +872,6 @@ async fn stage_download(batch: &ReceiveBatch<'_>, r: &Entry) -> Result<StagedFil
         let node_cb = node.clone();
         let folder_id_cb = folder_id.clone();
         let path_cb = r.path.clone();
-        let chunk_size = manifest.chunk_size as u64;
         let outcome = crate::swarm::fetch_chunks_swarm(
             &manifest,
             &store,
@@ -642,6 +935,12 @@ async fn stage_download(batch: &ReceiveBatch<'_>, r: &Entry) -> Result<StagedFil
         let mut done_chunks = 0usize;
         for hash in &manifest.chunks {
             if !store.has_verified(hash, &folder.folder_key)? {
+                let bytes = encrypted_size(
+                    manifest.chunk_size as u64,
+                    total_bytes,
+                    done_chunks + 1 == total_chunks,
+                );
+                node.inner.bandwidth.download(node.config(), bytes).await;
                 let resp = io
                     .request(|req_id| Wire::NeedChunk {
                         req_id,
@@ -687,7 +986,7 @@ async fn stage_download(batch: &ReceiveBatch<'_>, r: &Entry) -> Result<StagedFil
     })?;
     let want_mtime = if r.mtime_ms > 0 { r.mtime_ms } else { now_ms() };
     set_mtime_ms(&tmp.0, want_mtime);
-    Ok(tmp)
+    Ok((tmp, manifest))
 }
 
 fn commit_download(
@@ -695,59 +994,68 @@ fn commit_download(
     folder: &Folder,
     r: &Entry,
     local_old: Option<&Entry>,
-    had_conflict: bool,
-    tmp: StagedFile,
+    checked: CheckedFile,
+    (tmp, manifest): (StagedFile, Manifest),
 ) -> Result<()> {
     let folder_id = &folder.id;
     let target = safe_target_path(std::path::Path::new(&folder.path), &r.path)?;
-    tmp.install(&target, true, |meta| {
-        let disk_mtime = mtime_ms(meta);
-        let db = node.inner.db.lock().unwrap();
-        let tx = db.conn().unchecked_transaction()?;
-        if let Some(o) = local_old {
-            if !o.deleted {
-                db.add_version(
-                    folder_id,
-                    o,
-                    if had_conflict {
-                        "conflict"
-                    } else {
-                        "remote_update"
-                    },
-                    node.config().history_limit,
-                )?;
+    tmp.install(
+        &target,
+        &manifest,
+        checked.replacement(node, folder_id, &r.path, &target)?,
+        |meta, intent| {
+            let disk_mtime = mtime_ms(meta);
+            let db = node.inner.db.lock().unwrap();
+            let tx = db.conn().unchecked_transaction()?;
+            if let Some(o) = local_old {
+                if !o.deleted {
+                    db.add_version(
+                        folder_id,
+                        o,
+                        if checked.conflict {
+                            "conflict"
+                        } else {
+                            "remote_update"
+                        },
+                        node.config().history_limit,
+                    )?;
+                }
             }
-        }
-        let new_version = local_old
-            .map(|o| o.version.max(r.version))
-            .unwrap_or(r.version)
-            .max(1);
-        let entry = Entry {
-            path: r.path.clone(),
-            file_hash: r.file_hash.clone(),
-            size: r.size,
-            mtime_ms: disk_mtime,
-            version: new_version,
-            device_id: r.device_id.clone(),
-            deleted: false,
-            synced_hash: Some(r.file_hash.clone()),
-        };
-        db.upsert_entry(folder_id, &entry)?;
-        db.set_file_stamp(folder_id, &entry.path, &file_stamp(meta))?;
-        db.add_journal(folder_id, &r.path, "remote_put", Some(&r.file_hash))?;
-        db.add_event(
-            Some(folder_id),
-            if local_old.map(|o| !o.deleted).unwrap_or(false) {
-                "remote_file_changed"
-            } else {
-                "remote_file_added"
-            },
-            &format!("원격 파일 수신: {} ({}바이트)", r.path, r.size),
-        )?;
-        db.delete_partial(folder_id, &r.path)?;
-        tx.commit()?;
-        Ok(())
-    })
+            let new_version = local_old
+                .map(|o| o.version.max(r.version))
+                .unwrap_or(r.version)
+                .max(1);
+            let entry = Entry {
+                path: r.path.clone(),
+                file_hash: r.file_hash.clone(),
+                size: r.size,
+                mtime_ms: disk_mtime,
+                version: new_version,
+                device_id: r.device_id.clone(),
+                deleted: false,
+                synced_hash: Some(r.file_hash.clone()),
+                ancestry: r.ancestry.clone(),
+            };
+            db.upsert_entry(folder_id, &entry)?;
+            db.set_file_stamp(folder_id, &entry.path, &file_stamp(meta))?;
+            db.add_journal(folder_id, &r.path, "remote_put", Some(&r.file_hash))?;
+            db.add_event(
+                Some(folder_id),
+                if local_old.map(|o| !o.deleted).unwrap_or(false) {
+                    "remote_file_changed"
+                } else {
+                    "remote_file_added"
+                },
+                &format!("원격 파일 수신: {} ({}바이트)", r.path, r.size),
+            )?;
+            db.delete_partial(folder_id, &r.path)?;
+            if let Some(op) = intent {
+                op.mark_committed(&db)?;
+            }
+            tx.commit()?;
+            Ok(())
+        },
+    )
 }
 
 fn apply_delete(
@@ -755,32 +1063,25 @@ fn apply_delete(
     folder: &Folder,
     r: &Entry,
     local_old: Option<&Entry>,
-    preserved_as_conflict: bool,
+    checked: CheckedFile,
 ) -> Result<()> {
     let root = PathBuf::from(&folder.path);
     let target = safe_target_path(&root, &r.path)?;
-    // Do not unlink a user file before the trash record, history and
-    // tombstone have been accepted by SQLite. A cross-device copy also
-    // completes before we take the DB mutex.
-    let mut trashed_blob = None;
-    let backup = match std::fs::symlink_metadata(&target) {
-        Ok(meta) if meta.is_file() => {
-            let staged = if preserved_as_conflict {
-                StagedFile::beside(&target)
-            } else {
-                let name = format!("{}.blob", random_hex(16));
-                let path = node.inner.trash_dir.join(&name);
-                trashed_blob = Some(name);
-                StagedFile(path)
-            };
-            staged.snapshot(&target)?;
-            Some(staged)
-        }
-        Ok(_) => return Err(TideError::input("destination is not a regular file")),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e.into()),
+    let previous = checked
+        .replacement(node, &folder.id, &r.path, &target)?
+        .map(|revision| revision.displace(&target))
+        .transpose()?;
+    // Keep trash independent from open editor handles and writable even
+    // when the original was read-only. Copy before taking the DB lock.
+    let trash = if let Some(old) = previous.as_ref().filter(|_| !checked.conflict) {
+        let name = format!("{}.blob", random_hex(16));
+        let blob = StagedFile(node.inner.trash_dir.join(&name));
+        independent_copy(&old.backup, &blob.0, None)?;
+        crate::util::sync_parent(&blob.0)?;
+        Some((name, blob))
+    } else {
+        None
     };
-
     let db = node.inner.db.lock().unwrap();
     let tx = db.conn().unchecked_transaction()?;
     if let Some(o) = local_old {
@@ -788,7 +1089,7 @@ fn apply_delete(
             db.add_version(
                 &folder.id,
                 o,
-                if preserved_as_conflict {
+                if checked.conflict {
                     "conflict"
                 } else {
                     "remote_delete"
@@ -797,7 +1098,7 @@ fn apply_delete(
             )?;
         }
     }
-    if let Some(blob) = &trashed_blob {
+    if let Some((blob, _)) = &trash {
         let old = local_old
             .filter(|e| !e.deleted)
             .ok_or_else(|| TideError::input("unindexed file appeared during deletion"))?;
@@ -823,6 +1124,7 @@ fn apply_delete(
         device_id: r.device_id.clone(),
         deleted: true,
         synced_hash: Some(String::new()),
+        ancestry: r.ancestry.clone(),
     };
     db.upsert_entry(&folder.id, &entry)?;
     db.add_journal(&folder.id, &r.path, "remote_delete", None)?;
@@ -832,25 +1134,22 @@ fn apply_delete(
         &format!("원격 삭제: {}", r.path),
     )?;
     db.delete_partial(&folder.id, &r.path)?;
-    if let Some(backup) = backup {
-        std::fs::remove_file(&target)?;
-        if let Err(err) = tx.commit() {
-            // Restore even when trash and the sync root are on different volumes.
-            let undo = StagedFile::beside(&target);
-            if let Err(e) = undo
-                .snapshot(&backup.0)
-                .and_then(|_| undo.install(&target, false, |_| Ok(())))
-            {
-                let retained = backup.keep();
-                tracing::error!(?retained, "could not roll back delete: {e}");
-            }
-            return Err(err.into());
-        }
-        if trashed_blob.is_some() {
-            backup.keep();
-        }
-    } else {
-        tx.commit()?;
+    match target.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+        Ok(_) => return Err(TideError::input("file appeared during deletion")),
+    }
+    if let Some(old) = &previous {
+        old.check()?;
+        old.intent.mark_committed(&db)?;
+    }
+    tx.commit()?;
+    drop(db);
+    if let Some((_, blob)) = trash {
+        blob.keep();
+    }
+    if let Some(old) = previous {
+        old.committed();
     }
     Ok(())
 }
@@ -858,6 +1157,44 @@ fn apply_delete(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn readonly_copy_keeps_conflict_time_but_trash_is_removable() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("source");
+        std::fs::write(&src, b"original").unwrap();
+        let mut perms = src.metadata().unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&src, perms).unwrap();
+        let conflict = dir.path().join("conflict");
+        let trash = dir.path().join("trash");
+        independent_copy(&src, &conflict, Some(1_700_000_000_000)).unwrap();
+        assert_eq!(mtime_ms(&conflict.metadata().unwrap()), 1_700_000_000_000);
+        assert!(conflict.metadata().unwrap().permissions().readonly());
+        independent_copy(&src, &trash, None).unwrap();
+        assert!(!trash.metadata().unwrap().permissions().readonly());
+        std::fs::remove_file(trash).unwrap();
+    }
+
+    #[test]
+    fn checked_file_refuses_late_creation_edit_and_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note");
+        let mut checked = CheckedFile {
+            stamp: None,
+            revision: None,
+            conflict: false,
+        };
+        assert!(!checked.check(&path).unwrap());
+        std::fs::write(&path, b"first").unwrap();
+        assert!(checked.check(&path).is_err());
+        checked.stamp = Some(file_stamp(&path.metadata().unwrap()));
+        assert!(checked.check(&path).unwrap());
+        std::fs::write(&path, b"late edit").unwrap();
+        assert!(checked.check(&path).is_err());
+        std::fs::remove_file(&path).unwrap();
+        assert!(checked.check(&path).is_err());
+    }
 
     fn e(path: &str, hash: &str, version: u64, device: &str, synced: Option<&str>) -> Entry {
         Entry {
@@ -869,6 +1206,7 @@ mod tests {
             device_id: device.into(),
             deleted: false,
             synced_hash: synced.map(|s| s.to_string()),
+            ancestry: Default::default(),
         }
     }
 
@@ -922,7 +1260,8 @@ mod tests {
 
     #[test]
     fn stale_snapshot_does_not_revert_a_newer_synced_file() {
-        let newer = e("x", "updated", 3, "A", Some("updated"));
+        let mut newer = e("x", "updated", 3, "A", Some("updated"));
+        newer.ancestry.insert("B".into(), 2);
         for marker in [Some("old"), Some("base")] {
             let older = e("x", "old", 2, "B", marker);
             assert!(matches!(decide(Some(&newer), &older), Action::None));
@@ -943,6 +1282,27 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn ancestry_not_ack_distinguishes_multi_edit_descendant_from_fork() {
+        let base = e("x", "base", 1, "A", Some("base"));
+        let mut local = e("x", "local", 2, "A", Some("local"));
+        local.ancestry = base.child_ancestry();
+        for parent in [&base, &local] {
+            let mut middle = e("x", "middle", parent.version + 1, "B", None);
+            middle.ancestry = parent.child_ancestry();
+            let mut remote = e("x", "latest", middle.version + 1, "B", Some("latest"));
+            remote.ancestry = middle.child_ancestry();
+            let fork = parent.version == 1;
+            let Action::Apply { conflict_local, .. } = decide(Some(&local), &remote) else {
+                panic!("newer version must win");
+            };
+            assert_eq!(conflict_local.is_some(), fork);
+            assert_eq!(
+                matches!(decide(Some(&remote), &local), Action::ConflictLocalWin(_)),
+                fork
+            );
+        }
+    }
     #[test]
     fn acknowledgement_from_third_peer_does_not_hide_a_conflict() {
         for local_marker in [Some("base"), Some("offline")] {
@@ -976,6 +1336,22 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn encrypted_request_budget_counts_nonce_tag_and_short_tail() {
+        assert_eq!(encrypted_size(1024, 1025, false), 1052);
+        assert_eq!(encrypted_size(1024, 1025, true), 29);
+        assert_eq!(encrypted_size(1024, 2048, true), 1052);
+    }
+
+    #[test]
+    fn independent_files_stop_at_path_and_content_dependencies() {
+        let entry = |p, h| EntryWire::from(&e(p, h, 1, "A", None));
+        let mut files = vec![entry("a", "1"), entry("b", "2"), entry("a/x", "3")];
+        assert_eq!(independent_files(&files, 3), 2);
+        files[2] = entry("c", "1");
+        assert_eq!(independent_files(&files, 3), 2);
     }
 
     #[test]

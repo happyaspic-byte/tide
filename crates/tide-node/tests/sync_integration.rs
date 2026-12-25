@@ -1,4 +1,4 @@
-//! Two-node integration tests with real TCP + TLS sessions on loopback.
+//! Multi-node integration tests with real TCP + TLS sessions on loopback.
 //!
 //! Covers: create/modify/delete propagation, restart catch-up, conflict copies,
 //! invite one-time/expiry, read-only sharing with write approval, history and
@@ -250,11 +250,20 @@ async fn conflict_creates_copy_on_both_sides() {
         conflict_name_a.contains(&format!("충돌 - {loser_name}")),
         "conflict name should carry loser device name: {conflict_name_a}"
     );
-    // History recorded the conflict on both sides.
-    let ha = a.node.list_history(&fa.id, "doc.txt").unwrap();
-    let hb = b2.node.list_history(&fb.id, "doc.txt").unwrap();
-    assert!(ha.iter().any(|v| v.reason == "conflict"));
-    assert!(hb.iter().any(|v| v.reason == "conflict"));
+    // Publication can precede the peer's history transaction.
+    assert!(
+        wait_until(8000, || {
+            [&a, &b2].iter().all(|peer| {
+                peer.node
+                    .list_history(&fa.id, "doc.txt")
+                    .unwrap()
+                    .iter()
+                    .any(|v| v.reason == "conflict")
+            })
+        })
+        .await,
+        "both replicas must record conflict history"
+    );
 
     // Also check the conflict resolution produced no extra churn.
     tokio::time::sleep(Duration::from_millis(400)).await;
@@ -1473,6 +1482,144 @@ async fn incoming_update_preserves_unscanned_local_edit() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn directory_to_file_clears_only_synced_scaffolding() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (src, dst) = (tmp.path().join("src"), tmp.path().join("dst"));
+    let children = ["x/child", "x/a/b/leaf", "x/c/leaf", "other/file"];
+    for path in children {
+        let file = src.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, path).unwrap();
+    }
+    let a = start_node_ex(&tmp.path().join("a"), "A", false, 40).await;
+    let b = start_node_ex(&tmp.path().join("b"), "B", false, 40).await;
+    let f = a.node.add_folder(&src, None).await.unwrap();
+    let invite = a.node.create_invite(&f.id, false, None, false).unwrap();
+    b.node.join_folder(&invite.link, &dst, None).await.unwrap();
+    assert!(
+        wait_until(8000, || {
+            children.iter().all(|p| read(&dst.join(p)) == p.as_bytes())
+                && a.node
+                    .list_files(&f.id)
+                    .unwrap()
+                    .iter()
+                    .all(|e| e.locally_unchanged())
+        })
+        .await
+    );
+
+    std::fs::remove_dir_all(src.join("x")).unwrap();
+    std::fs::remove_file(src.join("other/file")).unwrap();
+    std::fs::write(src.join("x"), b"replacement").unwrap();
+    a.node.rescan_folder(&f.id).await.unwrap();
+    assert!(a.node.status().folders[0].pending_mass_delete.is_some());
+    a.node.confirm_mass_delete(&f.id).await.unwrap();
+    assert!(
+        wait_until(8000, || read(&dst.join("x")) == b"replacement"
+            && b.node.list_trash().unwrap().len() == children.len()
+            && b.node
+                .list_files(&f.id)
+                .unwrap()
+                .iter()
+                .any(|e| e.path == "x"))
+        .await
+    );
+    assert!(dst.join("other").is_dir());
+    let files = b.node.list_files(&f.id).unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].path, "x");
+    a.stop().await;
+    b.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn directory_to_file_retries_without_removing_local_obstructions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (src, dst) = (tmp.path().join("src"), tmp.path().join("dst"));
+    std::fs::create_dir_all(src.join("x/nested")).unwrap();
+    std::fs::write(src.join("x/nested/child"), b"child").unwrap();
+    let a = start_node_ex(&tmp.path().join("a"), "A", false, 40).await;
+    let b = start_node_ex(&tmp.path().join("b"), "B", false, 40).await;
+    let f = a.node.add_folder(&src, None).await.unwrap();
+    let invite = a.node.create_invite(&f.id, false, None, false).unwrap();
+    b.node.join_folder(&invite.link, &dst, None).await.unwrap();
+    assert!(
+        wait_until(8000, || read(&dst.join("x/nested/child")) == b"child"
+            && a.node.list_files(&f.id).unwrap()[0].locally_unchanged())
+        .await
+    );
+
+    let local = dst.join("x/nested/local");
+    let empty = dst.join("x/untracked");
+    std::fs::write(&local, b"keep").unwrap();
+    std::fs::create_dir(&empty).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(tmp.path(), dst.join("x/link")).unwrap();
+    std::fs::remove_dir_all(src.join("x")).unwrap();
+    std::fs::write(src.join("x"), b"replacement").unwrap();
+    a.node.rescan_folder(&f.id).await.unwrap();
+    assert!(
+        wait_until(8000, || b.node.list_trash().unwrap().len() == 1
+            && b.node
+                .status()
+                .recent_events
+                .iter()
+                .any(|e| e.kind == "error" && e.message.contains("(x)")))
+        .await
+    );
+    assert_eq!(read(&local), b"keep");
+    assert!(empty.is_dir());
+    #[cfg(unix)]
+    {
+        assert_eq!(std::fs::read_link(dst.join("x/link")).unwrap(), tmp.path());
+        std::fs::remove_file(dst.join("x/link")).unwrap();
+    }
+    std::fs::remove_file(local).unwrap();
+    std::fs::remove_dir(empty).unwrap();
+    assert!(wait_until(8000, || read(&dst.join("x")) == b"replacement").await);
+    a.stop().await;
+    b.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn file_replaced_by_directory_spanning_two_full_index_pages() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (src, dst) = (tmp.path().join("src"), tmp.path().join("dst"));
+    std::fs::create_dir(&src).unwrap();
+    let x = src.join("x");
+    std::fs::write(&x, b"original").unwrap();
+    let a = start_node_ex(&tmp.path().join("a"), "A", false, 40).await;
+    let b = start_node_ex(&tmp.path().join("b"), "B", false, 40).await;
+    let f = a.node.add_folder(&src, None).await.unwrap();
+    let invite = a.node.create_invite(&f.id, false, None, false).unwrap();
+    b.node.join_folder(&invite.link, &dst, None).await.unwrap();
+    assert!(
+        wait_until(8000, || read(&dst.join("x")) == b"original"
+            && a.node.list_files(&f.id).unwrap()[0].locally_unchanged())
+        .await
+    );
+
+    std::fs::remove_file(&x).unwrap();
+    std::fs::create_dir(&x).unwrap();
+    for i in 0..1024 {
+        std::fs::write(x.join(format!("{i:04}")), b"child").unwrap();
+    }
+    a.node.rescan_folder(&f.id).await.unwrap();
+    assert!(
+        wait_until(20000, || b.node.status().folders[0].files == 1024
+            && dst.join("x").is_dir())
+        .await
+    );
+    for i in 0..1024 {
+        assert_eq!(read(&dst.join(format!("x/{i:04}"))), b"child");
+    }
+    // One original file, one tombstone and two full pages of children. No replay.
+    assert_eq!(a.node.status().stats.index_entries_sent, 1026);
+    a.stop().await;
+    b.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn paged_sync_sends_only_changed_entries_and_replays_on_reselection() {
     let tmp = tempfile::tempdir().unwrap();
     let (src, dst) = (tmp.path().join("src"), tmp.path().join("dst"));
@@ -1687,6 +1834,193 @@ async fn offline_edit_survives_two_updates_already_synced_to_a_third_node() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn third_peer_ack_cannot_hide_losing_branch_from_two_offline_edits() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let (src, dst, replica) = (root.join("src"), root.join("dst"), root.join("replica"));
+    let mut cfg = test_config_ex(&root.join("a"), "a", false, 40);
+    let a = Node::start(cfg.clone()).await.unwrap();
+    cfg.listen = a.node.listen_addr().unwrap().to_string();
+    let b_cfg = test_config_ex(&root.join("b"), "b", false, 40);
+    let c_cfg = test_config_ex(&root.join("c"), "c", false, 40);
+    let b = Node::start(b_cfg.clone()).await.unwrap();
+    let c = Node::start(c_cfg.clone()).await.unwrap();
+    let f = a.node.add_folder(&src, None).await.unwrap();
+    std::fs::write(src.join("shared"), b"base").unwrap();
+    a.node.rescan_folder(&f.id).await.unwrap();
+    let link = a.node.create_invite(&f.id, false, None, false).unwrap();
+    b.node.join_folder(&link.link, &dst, None).await.unwrap();
+    c.node
+        .join_folder(&link.link, &replica, None)
+        .await
+        .unwrap();
+    let synced = |peer: &NodeHandle, version| {
+        peer.node
+            .list_files(&f.id)
+            .unwrap()
+            .iter()
+            .any(|e| e.path == "shared" && e.version == version && e.locally_unchanged())
+    };
+    assert!(wait_until(5000, || synced(&b, 1) && synced(&c, 1)).await);
+    b.stop().await;
+    std::fs::write(src.join("shared"), b"A branch").unwrap();
+    a.node.rescan_folder(&f.id).await.unwrap();
+    assert!(wait_until(5000, || synced(&a, 2) && synced(&c, 2)).await);
+    c.stop().await;
+    a.stop().await;
+
+    // Keep both other listeners down until B has indexed both changes.
+    let b = Node::start(b_cfg.clone()).await.unwrap();
+    for bytes in [b"B edit".as_slice(), b"B winner".as_slice()] {
+        std::fs::write(dst.join("shared"), bytes).unwrap();
+        b.node.rescan_folder(&f.id).await.unwrap();
+    }
+    assert_eq!(b.node.list_files(&f.id).unwrap()[0].version, 3);
+    b.stop().await;
+    let a = Node::start(cfg).await.unwrap();
+    let b = Node::start(b_cfg).await.unwrap();
+    let preserved = |dir: &Path| {
+        read(&dir.join("shared")) == b"B winner"
+            && read(&dir.join("shared (충돌 - a)")) == b"A branch"
+    };
+    assert!(wait_until(8000, || preserved(&src) && preserved(&dst)).await);
+    let c = Node::start(c_cfg).await.unwrap();
+    assert!(wait_until(8000, || preserved(&replica)).await);
+    for dir in [&src, &dst, &replica] {
+        assert_eq!(list_names(dir).len(), 2);
+    }
+    b.stop().await;
+    c.stop().await;
+    a.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn three_offline_writers_preserve_edits_and_converge_after_reconnect() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let hub = start_node_ex(&root.join("hub"), "hub", false, 40).await;
+    let source = root.join("source");
+    let folder = hub.node.add_folder(&source, None).await.unwrap();
+    let paths = ["draft", "delete-wins", "edit-wins", "obsolete"];
+    let base = b"common ancestor";
+    for path in paths {
+        std::fs::write(source.join(path), base).unwrap();
+    }
+    hub.node.rescan_folder(&folder.id).await.unwrap();
+    let invite = hub
+        .node
+        .create_invite(&folder.id, false, None, false)
+        .unwrap();
+
+    // All writers fork the same v1. Keep the hub online at its original address.
+    let mut writers = Vec::new();
+    for name in ["red", "green", "blue"] {
+        let cfg = test_config_ex(&root.join(name), name, false, 40);
+        let peer = Node::start(cfg.clone()).await.unwrap();
+        let dir = root.join(format!("{name}-files"));
+        peer.node
+            .join_folder(&invite.link, &dir, None)
+            .await
+            .unwrap();
+        assert!(
+            wait_until(8000, || paths.iter().all(|p| read(&dir.join(p)) == base)
+                && peer.node.list_files(&folder.id).unwrap().len() == paths.len())
+            .await,
+            "{name} did not receive the common base"
+        );
+        writers.push((peer.node.device_id(), name, cfg, dir));
+        peer.stop().await;
+    }
+
+    // All edits are v2. Assign roles by the tie-breaker, not random identity order.
+    writers.sort_by(|a, b| b.0.cmp(&a.0));
+    let (_, winner, first_cfg, first) = &writers[0];
+    let (_, second, second_cfg, middle) = &writers[1];
+    let (_, last, last_cfg, late) = &writers[2];
+    for (_, name, _, dir) in &writers {
+        std::fs::write(dir.join("draft"), name.as_bytes()).unwrap();
+    }
+    std::fs::remove_file(first.join("delete-wins")).unwrap();
+    std::fs::write(first.join("edit-wins"), b"kept edit").unwrap();
+    std::fs::remove_file(first.join("obsolete")).unwrap();
+    std::fs::remove_file(middle.join("edit-wins")).unwrap();
+    std::fs::write(late.join("delete-wins"), b"rescued edit").unwrap();
+
+    // Publish the winning branch before reconnecting either losing writer.
+    let high = Node::start(first_cfg.clone()).await.unwrap();
+    // Two of four files vanished while offline. Approve the held deletion
+    // explicitly instead of disabling the production guard for this test.
+    assert!(high.node.status().folders[0].pending_mass_delete.is_some());
+    high.node.confirm_mass_delete(&folder.id).await.unwrap();
+    let deleted = |peer: &NodeHandle| {
+        let gone = peer.node.list_tombstones(&folder.id).unwrap();
+        gone.len() == 2
+            && ["delete-wins", "obsolete"].iter().all(|path| {
+                gone.iter().any(|e| {
+                    e.path == *path && e.deleted && e.version == 2 && e.device_id == writers[0].0
+                })
+            })
+    };
+    assert!(
+        wait_until(8000, || deleted(&hub)
+            && read(&source.join("draft")) == winner.as_bytes()
+            && read(&source.join("edit-wins")) == b"kept edit")
+        .await,
+        "hub did not receive the winning branch"
+    );
+    let mid = Node::start(second_cfg.clone()).await.unwrap();
+    let second_copy = format!("draft (충돌 - {second})");
+    assert!(
+        wait_until(8000, || read(&source.join(&second_copy))
+            == second.as_bytes()
+            && read(&middle.join("edit-wins")) == b"kept edit")
+        .await,
+        "second writer must preserve its draft and accept the winning edit"
+    );
+
+    let last_copy = format!("draft (충돌 - {last})");
+    let rescued = format!("delete-wins (충돌 - {last})");
+    let expected: [(&str, &[u8]); 5] = [
+        ("draft", winner.as_bytes()),
+        (&second_copy, second.as_bytes()),
+        (&last_copy, last.as_bytes()),
+        ("edit-wins", b"kept edit"),
+        (&rescued, b"rescued edit"),
+    ];
+    for reconnect in [false, true] {
+        // A new file proves that the second session exchanged indexes rather
+        // than merely observing the previous session's files on disk.
+        if reconnect {
+            std::fs::write(late.join("receipt"), b"back online").unwrap();
+        }
+        let low = Node::start(last_cfg.clone()).await.unwrap();
+        let replicas = [
+            (&hub, &source),
+            (&high, first),
+            (&mid, middle),
+            (&low, late),
+        ];
+        assert!(
+            wait_until(10000, || replicas.iter().all(|(peer, dir)| {
+                deleted(peer)
+                    && list_names(dir).len() == expected.len() + usize::from(reconnect)
+                    && expected
+                        .iter()
+                        .all(|(p, bytes)| read(&dir.join(p)) == *bytes)
+                    && (!reconnect || read(&dir.join("receipt")) == b"back online")
+            }))
+            .await,
+            "replicas diverged (reconnect={reconnect}): {:?}",
+            replicas.map(|(_, dir)| list_names(dir))
+        );
+        low.stop().await;
+    }
+    mid.stop().await;
+    high.stop().await;
+    hub.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn remote_delete_can_retry_after_database_failure_without_losing_trash() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
@@ -1722,6 +2056,8 @@ async fn remote_delete_can_retry_after_database_failure_without_losing_trash() {
     assert_eq!(b.node.list_files(&f.id).unwrap().len(), 1);
     assert!(b.node.list_trash().unwrap().is_empty());
     assert_eq!(std::fs::read_dir(root.join("b/trash")).unwrap().count(), 0);
+    let alias = root.join("editor");
+    std::fs::hard_link(dst.join("note"), &alias).unwrap();
     db.conn().execute_batch("DROP TRIGGER fail_trash;").unwrap();
     assert!(
         wait_until(5000, || !dst.join("note").exists()
@@ -1729,6 +2065,7 @@ async fn remote_delete_can_retry_after_database_failure_without_losing_trash() {
         .await
     );
     let trash_id = b.node.list_trash().unwrap()[0].id;
+    std::fs::write(alias, b"changed").unwrap();
     b.node.restore_trash(trash_id).await.unwrap();
     assert!(wait_until(5000, || read(&src.join("note")) == b"survive").await);
     b.stop().await;

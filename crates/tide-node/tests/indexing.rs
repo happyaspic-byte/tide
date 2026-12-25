@@ -223,6 +223,54 @@ async fn optional_maintenance_collects_old_orphans_between_restarts() {
 }
 
 #[tokio::test]
+async fn startup_recovers_interrupted_delete_and_keeps_both_replacement_versions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let dir = root.join("files");
+    let node = start(root).await;
+    let f = node.node.add_folder(&dir, None).await.unwrap();
+    for name in ["deleted", "edited"] {
+        std::fs::write(dir.join(name), b"old").unwrap();
+    }
+    node.node.rescan_folder(&f.id).await.unwrap();
+    node.stop().await;
+    let db = tide_core::db::Db::open(&root.join("state/tide.db")).unwrap();
+    for (id, name, backup, trash) in [
+        (1, "deleted", "11111111111111111111111111111111.blob", true),
+        (2, "edited", ".tide.tmp.2222222222222222", false),
+    ] {
+        let dest = if trash {
+            root.join("state/trash")
+        } else {
+            dir.clone()
+        };
+        std::fs::rename(dir.join(name), dest.join(backup)).unwrap();
+        let record =
+            serde_json::json!({"folder": f.id, "path": name, "backup": backup, "trash": trash});
+        db.set_meta(&format!("file-op:{id:032x}"), &record.to_string())
+            .unwrap();
+    }
+    std::fs::write(dir.join("edited"), b"later").unwrap();
+    for _ in 0..2 {
+        let n = start(root).await;
+        assert_eq!(std::fs::read(dir.join("deleted")).unwrap(), b"old");
+        assert_eq!(std::fs::read(dir.join("edited")).unwrap(), b"later");
+        assert_eq!(
+            std::fs::read(dir.join(format!("tide-recovered-{:032x}", 2))).unwrap(),
+            b"old"
+        );
+        assert_eq!(n.node.list_files(&f.id).unwrap().len(), 3);
+        for id in [1, 2] {
+            assert!(db
+                .get_meta(&format!("file-op:{id:032x}"))
+                .unwrap()
+                .is_none());
+        }
+        n.stop().await;
+    }
+}
+
+#[tokio::test]
 async fn failed_history_restore_keeps_current_file_and_cleans_staging() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
@@ -274,14 +322,82 @@ async fn failed_history_restore_keeps_current_file_and_cleans_staging() {
         .execute_batch("DROP TRIGGER fail_restore;")
         .unwrap();
     std::fs::write(&path, b"unindexed").unwrap();
+    db.conn().execute_batch("CREATE TRIGGER fail_copy BEFORE INSERT ON files BEGIN SELECT RAISE(ABORT,'cannot record conflict'); END;").unwrap();
+    assert!(n
+        .node
+        .restore_version(&f.id, "note", version.id)
+        .await
+        .is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), b"unindexed");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    db.conn().execute_batch("DROP TRIGGER fail_copy;").unwrap();
+    let alias = root.join("editor");
+    std::fs::hard_link(&path, &alias).unwrap();
     n.node
         .restore_version(&f.id, "note", version.id)
         .await
         .unwrap();
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "first");
+    std::fs::write(alias, b"later edit").unwrap();
     assert!(std::fs::read_dir(&dir)
         .unwrap()
         .any(|item| std::fs::read(item.unwrap().path()).unwrap() == b"unindexed"));
+    n.stop().await;
+}
+
+#[tokio::test]
+async fn trash_restore_preserves_held_revision_through_gc() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let dir = root.join("files");
+    let n = start(root).await;
+    let f = n.node.add_folder(&dir, None).await.unwrap();
+    let path = dir.join("note");
+    std::fs::write(&path, b"latest").unwrap();
+    std::fs::write(dir.join("other"), b"other").unwrap();
+    n.node.rescan_folder(&f.id).await.unwrap();
+    let db = tide_core::db::Db::open(&root.join("state/tide.db")).unwrap();
+    let latest = db.get_entry(&f.id, "note").unwrap().unwrap();
+    let chunk = db
+        .get_manifest(&latest.file_hash)
+        .unwrap()
+        .unwrap()
+        .chunks
+        .remove(0);
+    let cached = n
+        .node
+        .chunk_store(&f.id)
+        .root()
+        .join(&chunk[..2])
+        .join(&chunk);
+    std::fs::File::open(cached)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::remove_file(dir.join("other")).unwrap();
+    n.node.rescan_folder(&f.id).await.unwrap();
+    assert!(n.node.status().folders[0].pending_mass_delete.is_some());
+    let m = tide_core::chunker::manifest_from_bytes(b"older", f.chunk_size as usize);
+    std::fs::write(root.join("state/trash/older.blob"), b"older").unwrap();
+    let id = db
+        .add_trash(&f.id, "note", "older.blob", m.size, &m.file_hash, "peer")
+        .unwrap();
+    n.node.restore_trash(id).await.unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"older");
+    n.node.collect_garbage(&f.id, true).await.unwrap();
+    let version = n
+        .node
+        .list_history(&f.id, "note")
+        .unwrap()
+        .into_iter()
+        .find(|v| v.file_hash == latest.file_hash)
+        .unwrap();
+    n.node
+        .restore_version(&f.id, "note", version.id)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"latest");
     n.stop().await;
 }
 
@@ -378,6 +494,53 @@ async fn startup_cleans_only_staging_files_recorded_for_interrupted_downloads() 
             .unwrap()
             .referenced_chunks,
         1
+    );
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn startup_processes_partials_before_reading_a_corrupt_tail() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let dir = root.join("files");
+    let node = start(root).await;
+    let f = node.node.add_folder(&dir, None).await.unwrap();
+    node.stop().await;
+
+    let db = tide_core::db::Db::open(&root.join("state/tide.db")).unwrap();
+    let m = tide_core::chunker::manifest_from_bytes(b"content", 16384);
+    let mut pending = serde_json::to_value(&m).unwrap();
+    pending["staging_id"] = "0123456789abcdef".into();
+    let json = pending.to_string();
+    let staged = dir.join(".tide.tmp.0123456789abcdef");
+    std::fs::write(&staged, b"incomplete").unwrap();
+    db.put_partial(&f.id, "a", &json).unwrap();
+    // Fail at row decoding, not JSON parsing. Even a two-row batch would
+    // encounter this error before removing the first staging file.
+    pending["staging_id"] = "fedcba9876543210".into();
+    let second = dir.join(".tide.tmp.fedcba9876543210");
+    std::fs::write(&second, b"pending").unwrap();
+    db.put_partial(&f.id, "b", &pending.to_string()).unwrap();
+    db.conn()
+        .execute_batch("UPDATE partials SET manifest_json = X'FF' WHERE path = 'b'")
+        .unwrap();
+    let node = start(root).await;
+    assert!(!staged.exists());
+    assert_eq!(std::fs::read(&second).unwrap(), b"pending");
+    assert_eq!(db.get_partial(&f.id, "a").unwrap(), Some(json));
+    node.stop().await;
+
+    // A retry must advance past the already removed file and legacy rows.
+    let legacy = serde_json::to_string(&m).unwrap();
+    for i in 0..256 {
+        db.put_partial(&f.id, &format!("a/{i}"), &legacy).unwrap();
+    }
+    db.put_partial(&f.id, "b", &pending.to_string()).unwrap();
+    let node = start(root).await;
+    assert!(!second.exists());
+    assert_eq!(
+        db.get_partial(&f.id, "b").unwrap(),
+        Some(pending.to_string())
     );
     node.stop().await;
 }

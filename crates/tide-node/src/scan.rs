@@ -49,6 +49,7 @@ fn mark_deleted(
         device_id: device_id.to_string(),
         deleted: true,
         synced_hash: e.synced_hash.clone(),
+        ancestry: e.child_ancestry(),
     };
     db.upsert_entry(&folder.id, &ne)?;
     db.add_journal(&folder.id, path, "local_delete", None)?;
@@ -170,7 +171,7 @@ pub fn scan_folder_blocking(
             root.display()
         )));
     }
-    let matcher = IgnoreMatcher::load(root, &folder.excludes);
+    let matcher = IgnoreMatcher::load(root, &folder.excludes)?;
     let store = node.chunk_store(&folder.id);
     let chunk_size = folder.chunk_size as usize;
     let device_id = node.device_id();
@@ -192,6 +193,7 @@ pub fn scan_folder_blocking(
             _ => {}
         }
     }
+    node.observe_ignore_rules(&folder.id, &matcher);
     let touched = paths
         .filter(|_| prev_hold.is_none())
         .and_then(|paths| changed_files(root, folder, &matcher, paths));
@@ -286,6 +288,7 @@ pub fn scan_folder_blocking(
                     device_id: device_id.clone(),
                     deleted: false,
                     synced_hash: e.synced_hash.clone(),
+                    ancestry: e.child_ancestry(),
                 };
                 db.upsert_entry(&folder.id, &ne)?;
                 db.add_journal(
@@ -325,6 +328,7 @@ pub fn scan_folder_blocking(
                     device_id: device_id.clone(),
                     deleted: false,
                     synced_hash: None,
+                    ancestry: Default::default(),
                 };
                 db.upsert_entry(&folder.id, &ne)?;
                 db.add_journal(&folder.id, rel, "local_add", Some(&ne.file_hash))?;

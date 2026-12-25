@@ -138,39 +138,94 @@ pub fn import_resilio_ignore_list(root: &Path) -> std::io::Result<Option<Resilio
 pub struct IgnoreMatcher {
     folder: Gitignore,
     device: Gitignore,
+    folder_fingerprint: [u8; 32],
 }
 
 impl IgnoreMatcher {
     /// Load `<root>/.tideignore` plus device-local exclude patterns.
-    pub fn load(root: &Path, device_excludes: &[String]) -> Self {
-        let mut fb = GitignoreBuilder::new(root);
-        // Built-in defaults first; `.tideignore` lines are appended after them
-        // so user rules (including negations like `!@eaDir/`) take precedence.
-        for pat in DEFAULT_IGNORE_PATTERNS {
-            let _ = fb.add_line(None, pat);
-        }
-        let p = root.join(".tideignore");
-        if p.is_file() {
-            let _ = fb.add(&p);
-        }
-        let folder = fb.build().unwrap_or_else(|_| {
-            // A malformed `.tideignore` must not silently drop the built-in defaults.
-            let mut fb2 = GitignoreBuilder::new(root);
-            for pat in DEFAULT_IGNORE_PATTERNS {
-                let _ = fb2.add_line(None, pat);
+    pub fn load(root: &Path, device_excludes: &[String]) -> crate::error::Result<Self> {
+        let path = root.join(".tideignore");
+        let source = match path.symlink_metadata() {
+            Ok(meta) if meta.is_file() => Some(path.as_path()),
+            Ok(_) => {
+                return Err(crate::error::TideError::input(
+                    ".tideignore must be a regular file",
+                ))
             }
-            fb2.build().unwrap_or_else(|_| Gitignore::empty())
-        });
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(crate::error::TideError::input(format!(".tideignore: {e}"))),
+        };
+        let (folder, folder_fingerprint) = Self::folder_rules(root, source)?;
+        Ok(Self {
+            folder,
+            folder_fingerprint,
+            device: Self::device_rules(root, device_excludes)?,
+        })
+    }
 
-        let mut db = GitignoreBuilder::new(root);
-        for pat in device_excludes {
-            let pat = pat.trim();
-            if !pat.is_empty() && !pat.starts_with('#') {
-                let _ = db.add_line(None, pat);
+    /// Check downloaded rules before replacing the last usable policy.
+    pub fn validate_staged(root: &Path, path: &Path) -> crate::error::Result<()> {
+        Self::folder_rules(root, Some(path)).map(drop)
+    }
+
+    /// Identifies the ordered rules loaded from `.tideignore`, independent of selection.
+    pub fn folder_fingerprint(&self) -> [u8; 32] {
+        self.folder_fingerprint
+    }
+
+    fn folder_rules(
+        root: &Path,
+        source: Option<&Path>,
+    ) -> crate::error::Result<(Gitignore, [u8; 32])> {
+        use std::io::BufRead;
+        let invalid = |e| crate::error::TideError::input(format!(".tideignore: {e}"));
+        let mut builder = GitignoreBuilder::new(root);
+        builder.allow_unclosed_class(false);
+        // User rules must come last so negations can override defaults.
+        for pat in DEFAULT_IGNORE_PATTERNS {
+            builder.add_line(None, pat).map_err(invalid)?;
+        }
+        // Hash and compile the same snapshot, including when the file is
+        // replaced mid-read. Match GitignoreBuilder::add's BOM handling.
+        let mut hash = blake3::Hasher::new();
+        if let Some(path) = source {
+            let io_error = |e| crate::error::TideError::input(format!(".tideignore: {e}"));
+            let file = std::fs::File::open(path).map_err(io_error)?;
+            for (i, line) in std::io::BufReader::new(file).lines().enumerate() {
+                let line = line.map_err(io_error)?;
+                let rule = if i == 0 {
+                    line.trim_start_matches('\u{feff}')
+                } else {
+                    &line
+                };
+                if rule.starts_with('#') || rule.trim().is_empty() {
+                    continue;
+                }
+                builder.add_line(Some(path.to_owned()), rule).map_err(|e| {
+                    crate::error::TideError::input(format!(".tideignore:{}: {e}", i + 1))
+                })?;
+                hash.update(rule.as_bytes());
+                hash.update(b"\n");
             }
         }
-        let device = db.build().unwrap_or_else(|_| Gitignore::empty());
-        Self { folder, device }
+        Ok((
+            builder.build().map_err(invalid)?,
+            *hash.finalize().as_bytes(),
+        ))
+    }
+
+    pub fn validate_excludes(patterns: &[String]) -> crate::error::Result<()> {
+        Self::device_rules(Path::new(""), patterns).map(drop)
+    }
+
+    fn device_rules(root: &Path, patterns: &[String]) -> crate::error::Result<Gitignore> {
+        let invalid = |e| crate::error::TideError::input(format!("device excludes: {e}"));
+        let mut builder = GitignoreBuilder::new(root);
+        builder.allow_unclosed_class(false);
+        for pat in patterns {
+            builder.add_line(None, pat.trim()).map_err(invalid)?;
+        }
+        builder.build().map_err(invalid)
     }
 
     /// Is the relative path ignored (by .tideignore, device excludes, or temp rules)?
@@ -246,7 +301,7 @@ mod tests {
             "# comment\n*.tmp\nsecret/\n!important.tmp\nbuild/**\n",
         )
         .unwrap();
-        let m = IgnoreMatcher::load(dir.path(), &[]);
+        let m = IgnoreMatcher::load(dir.path(), &[]).unwrap();
         assert!(m.is_file_ignored("a.tmp"));
         assert!(m.is_file_ignored("sub/b.tmp"));
         assert!(!m.is_file_ignored("important.tmp"));
@@ -291,7 +346,7 @@ mod tests {
         assert!(tideignore.contains("!keep.bak"));
         assert!(!tideignore.contains("resiliom comment"));
 
-        let m = IgnoreMatcher::load(dir.path(), &[]);
+        let m = IgnoreMatcher::load(dir.path(), &[]).unwrap();
         assert!(m.is_file_ignored("data.bak"));
         assert!(!m.is_file_ignored("keep.bak"));
         assert!(m.is_file_ignored("secret/x"));
@@ -351,7 +406,8 @@ mod tests {
     #[test]
     fn device_excludes_override() {
         let dir = tempfile::tempdir().unwrap();
-        let m = IgnoreMatcher::load(dir.path(), &["*.iso".to_string(), "big/".to_string()]);
+        let m =
+            IgnoreMatcher::load(dir.path(), &["*.iso".to_string(), "big/".to_string()]).unwrap();
         assert!(m.is_file_ignored("image.iso"));
         assert!(m.is_file_ignored("big/data.bin"));
         assert!(!m.is_file_ignored("doc.txt"));
@@ -360,7 +416,7 @@ mod tests {
     #[test]
     fn default_ignore_list_covers_nas_and_os_junk() {
         let dir = tempfile::tempdir().unwrap();
-        let m = IgnoreMatcher::load(dir.path(), &[]);
+        let m = IgnoreMatcher::load(dir.path(), &[]).unwrap();
         for p in [
             "@eaDir/x.jpg",
             "photos/@eaDir/thumb.jpg",
@@ -406,7 +462,7 @@ mod tests {
             "!@eaDir/\n!~$keep.docx\n!Thumbs.db\n",
         )
         .unwrap();
-        let m = IgnoreMatcher::load(dir.path(), &[]);
+        let m = IgnoreMatcher::load(dir.path(), &[]).unwrap();
         assert!(!m.is_folder_ignored("@eaDir"));
         assert!(!m.is_file_ignored("@eaDir/photo.jpg"));
         assert!(!m.is_file_ignored("sub/@eaDir/photo.jpg"));

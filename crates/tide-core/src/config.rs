@@ -34,6 +34,10 @@ pub fn default_data_dir() -> PathBuf {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NodeConfig {
+    /// Aggregate encrypted chunk bytes per second. Zero means unlimited.
+    pub upload_limit_bps: u64,
+    pub download_limit_bps: u64,
+    pub bandwidth_schedule: Vec<BandwidthWindow>,
     /// Where identity, DB, chunk store and trash live.
     pub data_dir: PathBuf,
     /// Peer listen address. Use a tailnet IP in production (`100.x.y.z:7654`).
@@ -92,6 +96,9 @@ pub struct NodeConfig {
 impl Default for NodeConfig {
     fn default() -> Self {
         Self {
+            upload_limit_bps: 0,
+            download_limit_bps: 0,
+            bandwidth_schedule: Vec::new(),
             data_dir: default_data_dir(),
             listen: DEFAULT_LISTEN.to_string(),
             api_listen: Some(DEFAULT_API_LISTEN.to_string()),
@@ -117,6 +124,60 @@ impl Default for NodeConfig {
             swarm_max_inflight: DEFAULT_SWARM_MAX_INFLIGHT,
             swarm_chunk_timeout_ms: DEFAULT_SWARM_CHUNK_TIMEOUT_MS,
         }
+    }
+}
+
+/// Daily UTC interval [start, end), in minutes after midnight. May wrap.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BandwidthWindow {
+    pub start_minute_utc: u16,
+    pub end_minute_utc: u16,
+    pub upload_limit_bps: u64,
+    pub download_limit_bps: u64,
+}
+
+impl BandwidthWindow {
+    fn contains(&self, minute: u16) -> bool {
+        let (start, end) = (self.start_minute_utc, self.end_minute_utc);
+        if start <= end {
+            (start..end).contains(&minute)
+        } else {
+            minute >= start || minute < end
+        }
+    }
+}
+
+impl std::str::FromStr for BandwidthWindow {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        const BAD: &str = "expected HH:MM-HH:MM=UPLOAD:DOWNLOAD (UTC, bytes/sec)";
+        fn minute(s: &str) -> Option<u16> {
+            let (h, m) = s.split_once(':')?;
+            if h.len() != 2
+                || m.len() != 2
+                || !h.bytes().chain(m.bytes()).all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            let (h, m) = (h.parse::<u16>().ok()?, m.parse::<u16>().ok()?);
+            (h < 24 && m < 60).then_some(h * 60 + m)
+        }
+        let (interval, rates) = value.split_once('=').ok_or(BAD)?;
+        let (start, end) = interval.split_once('-').ok_or(BAD)?;
+        let (up, down) = rates.split_once(':').ok_or(BAD)?;
+        let start_minute_utc = minute(start).ok_or(BAD)?;
+        let end_minute_utc = minute(end).ok_or(BAD)?;
+        if start_minute_utc == end_minute_utc {
+            return Err("bandwidth window cannot be empty");
+        }
+        Ok(Self {
+            start_minute_utc,
+            end_minute_utc,
+            upload_limit_bps: up.parse().map_err(|_| BAD)?,
+            download_limit_bps: down.parse().map_err(|_| BAD)?,
+        })
     }
 }
 
@@ -160,7 +221,31 @@ impl NodeConfig {
         Ok(())
     }
 
+    /// Effective (upload, download) in bytes/sec at a UTC minute of day.
+    pub fn bandwidth_at(&self, minute: u16) -> (u64, u64) {
+        self.bandwidth_schedule
+            .iter()
+            .find(|w| w.contains(minute))
+            .map(|w| (w.upload_limit_bps, w.download_limit_bps))
+            .unwrap_or((self.upload_limit_bps, self.download_limit_bps))
+    }
+
     pub fn validate(&self) -> Result<()> {
+        let mut occupied = [false; 1440];
+        for w in &self.bandwidth_schedule {
+            let (mut minute, end) = (w.start_minute_utc, w.end_minute_utc);
+            if minute >= 1440 || end >= 1440 || minute == end {
+                return Err(TideError::Config("invalid UTC bandwidth window".into()));
+            }
+            while minute != end {
+                if std::mem::replace(&mut occupied[minute as usize], true) {
+                    return Err(TideError::Config(
+                        "overlapping UTC bandwidth windows".into(),
+                    ));
+                }
+                minute = (minute + 1) % 1440;
+            }
+        }
         if self.chunk_size < crate::chunker::MIN_CHUNK_SIZE
             || self.chunk_size > crate::chunker::MAX_CHUNK_SIZE
         {
@@ -184,6 +269,28 @@ impl NodeConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn daily_limits_wrap_and_reject_overlap() {
+        let mut c: NodeConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(c.bandwidth_at(0), (0, 0));
+        c.upload_limit_bps = 80;
+        c.bandwidth_schedule
+            .push("22:15-06:00=0:20".parse().unwrap());
+        c.bandwidth_schedule
+            .push("06:00-07:00=10:30".parse().unwrap());
+        c.validate().unwrap();
+        assert_eq!(c.bandwidth_at(22 * 60 + 14), (80, 0));
+        assert_eq!(c.bandwidth_at(22 * 60 + 15), (0, 20));
+        assert_eq!(c.bandwidth_at(0), (0, 20));
+        assert_eq!(c.bandwidth_at(360), (10, 30));
+        c.bandwidth_schedule
+            .push("05:59-06:00=1:1".parse().unwrap());
+        assert!(c.validate().is_err());
+        for bad in ["24:00-02:00=1:2", "01:60-02:00=1:2", "01:00-01:00=0:0"] {
+            assert!(bad.parse::<BandwidthWindow>().is_err());
+        }
+    }
 
     #[test]
     fn defaults_are_safe() {

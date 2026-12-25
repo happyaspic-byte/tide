@@ -38,6 +38,8 @@ pub(crate) struct NodeInner {
     // Retain the OS lock for the lifetime of all writers, including blocking tasks.
     _data_lock: std::fs::File,
     pub config: NodeConfig,
+    pub bandwidth: crate::bandwidth::Bandwidth,
+    pub upload_slots: Arc<tokio::sync::Semaphore>,
     pub identity: Identity,
     pub device_name: String,
     pub db: Mutex<Db>,
@@ -46,8 +48,10 @@ pub(crate) struct NodeInner {
     pub epoch: AtomicU64,
     pub transfers: Mutex<HashMap<String, TransferInfo>>,
     pub sessions: Mutex<HashMap<String, SessionRegistryEntry>>,
+    runtime: tokio::runtime::Handle,
     registration: AsyncMutex<()>,
     pub scan_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+    ignore_fingerprints: Mutex<HashMap<String, [u8; 32]>>,
     pub listen_addr: Mutex<Option<SocketAddr>>,
     pub api_addr: Mutex<Option<SocketAddr>>,
     pub discovery: Mutex<DiscoverySnapshot>,
@@ -304,6 +308,8 @@ impl Node {
 
         let inner = Arc::new(NodeInner {
             _data_lock: data_lock,
+            bandwidth: Default::default(),
+            upload_slots: Arc::new(tokio::sync::Semaphore::new(16)),
             config: config.clone(),
             identity,
             device_name,
@@ -313,8 +319,10 @@ impl Node {
             epoch: AtomicU64::new(1),
             transfers: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
+            runtime: tokio::runtime::Handle::current(),
             registration: AsyncMutex::new(()),
             scan_locks: Mutex::new(HashMap::new()),
+            ignore_fingerprints: Mutex::new(HashMap::new()),
             listen_addr: Mutex::new(None),
             api_addr: Mutex::new(None),
             discovery: Mutex::new(DiscoverySnapshot::default()),
@@ -330,6 +338,8 @@ impl Node {
             watchers: Mutex::new(HashMap::new()),
         });
         let node = Node { inner };
+
+        crate::recovery::replay(&node)?;
 
         // Purge trash older than the retention window.
         node.purge_expired_trash();
@@ -529,6 +539,7 @@ impl Node {
     pub async fn add_folder(&self, path: &Path, name: Option<&str>) -> Result<Folder> {
         let registration = self.inner.registration.lock().await;
         let path_buf = self.new_folder_path(path)?;
+        tide_core::ignore::IgnoreMatcher::load(&path_buf, &[])?;
         let path_str = path_buf.to_string_lossy().to_string();
         let folder_name = name
             .map(|s| s.trim().to_string())
@@ -581,6 +592,7 @@ impl Node {
         let folder = self.require_folder(id)?;
         {
             let db = self.inner.db.lock().unwrap();
+            crate::recovery::ensure_removable(&db, id)?;
             db.remove_folder(id)?;
             // Restart affected connections with the reduced folder list.
             self.inner
@@ -595,6 +607,7 @@ impl Node {
             );
         }
         self.inner.watchers.lock().unwrap().remove(id);
+        self.inner.ignore_fingerprints.lock().unwrap().remove(id);
         self.bump_epoch();
         Ok(())
     }
@@ -605,26 +618,65 @@ impl Node {
         selected_subpaths: Option<Vec<String>>,
         excludes: Option<Vec<String>>,
     ) -> Result<Folder> {
-        let f = self.require_folder(id)?;
-        let subs = selected_subpaths.unwrap_or(f.selected_subpaths);
-        let ex = excludes.unwrap_or(f.excludes);
-        self.inner
-            .db
-            .lock()
-            .unwrap()
-            .set_folder_options(id, &subs, &ex)?;
+        if let Some(patterns) = &excludes {
+            tide_core::ignore::IgnoreMatcher::validate_excludes(patterns)?;
+        }
+        // Keep the read, partial update and returned snapshot under one lock.
+        let folder = {
+            let db = self.inner.db.lock().unwrap();
+            let mut folder = db
+                .get_folder(id)?
+                .ok_or_else(|| TideError::NotFound(format!("folder {id}")))?;
+            if let Some(subpaths) = selected_subpaths {
+                folder.selected_subpaths = subpaths;
+            }
+            if let Some(patterns) = excludes {
+                folder.excludes = patterns;
+            }
+            db.set_folder_options(id, &folder.selected_subpaths, &folder.excludes)?;
+            folder
+        };
         self.bump_epoch();
         self.request_index(id);
-        self.require_folder(id)
+        Ok(folder)
+    }
+
+    /// Called under the folder lock. A receive batch can skip files using a
+    /// policy that was never scanned or indexed, even between two local scans.
+    pub(crate) fn observe_ignore_rules(
+        &self,
+        id: &str,
+        matcher: &tide_core::ignore::IgnoreMatcher,
+    ) {
+        let current = matcher.folder_fingerprint();
+        let mut fingerprints = self.inner.ignore_fingerprints.lock().unwrap();
+        let Some(previous) = fingerprints.get_mut(id) else {
+            fingerprints.insert(id.to_owned(), current);
+            return;
+        };
+        if *previous != current {
+            *previous = current;
+            drop(fingerprints);
+            self.request_index(id);
+        }
     }
 
     /// Selective sync may now cover paths skipped at the previous cursor.
-    fn request_index(&self, folder_id: &str) {
+    pub(crate) fn request_index(&self, folder_id: &str) {
         for peer in self.inner.sessions.lock().unwrap().values() {
             if peer.shared_folders.iter().any(|id| id == folder_id) {
-                let _ = peer.io.tx.try_send(Wire::ChangeNotify {
+                let tx = &peer.io.tx;
+                let notify = Wire::ChangeNotify {
                     folder_id: Some(folder_id.to_owned()),
-                });
+                };
+                if let Err(tokio::sync::mpsc::error::TrySendError::Full(msg)) = tx.try_send(notify)
+                {
+                    // Never lose a cursor reset to a temporarily full writer.
+                    let tx = tx.clone();
+                    self.inner.runtime.spawn(async move {
+                        let _ = tx.send(msg).await;
+                    });
+                }
             }
         }
     }
@@ -669,9 +721,6 @@ impl Node {
 
         if !changed.is_empty() || stats.removed > 0 || stats.added > 0 || stats.changed > 0 {
             self.bump_epoch();
-        }
-        if changed.iter().any(|path| path == ".tideignore") {
-            self.request_index(id);
         }
         Ok(stats)
     }
@@ -869,7 +918,7 @@ impl Node {
         let path_buf = self.new_folder_path(path)?;
 
         // A1: initial-join protection for non-empty local folders.
-        let existing_matcher = tide_core::ignore::IgnoreMatcher::load(&path_buf, &[]);
+        let existing_matcher = tide_core::ignore::IgnoreMatcher::load(&path_buf, &[])?;
         let existing_files = collect_existing_local_files(&path_buf, &existing_matcher)?;
         if !existing_files.is_empty() && !preserve_existing {
             let sample: Vec<String> = existing_files.iter().take(5).cloned().collect();
